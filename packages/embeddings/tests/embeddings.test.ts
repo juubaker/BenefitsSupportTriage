@@ -175,3 +175,25 @@ describe("edges", () => {
     expect(config.dimensions).toBe(WIDTH);
   });
 });
+
+describe("option handling", () => {
+  it("reads an injected env rather than process.env", () => {
+    // createAgentRuntime takes an env parameter for testability; that only
+    // works if the embedder can be pointed at the same object.
+    const { config } = createEmbedClient({
+      env: { OLLAMA_EMBED_MODEL: "mxbai-embed-large", EMBED_DIM: "1024" } as NodeJS.ProcessEnv,
+    });
+    expect(config.ollamaModel).toBe("mxbai-embed-large");
+    expect(config.dimensions).toBe(1024);
+  });
+
+  it("ignores undefined overrides instead of blanking the default", () => {
+    // `{ ollamaUrl: env.OLLAMA_URL }` with that variable unset would otherwise
+    // set the URL to undefined and every request would go to "undefined/api/...".
+    const { config } = createEmbedClient({
+      config: { ollamaUrl: undefined, ollamaModel: undefined },
+    });
+    expect(config.ollamaUrl).toBe("http://localhost:11434");
+    expect(config.ollamaModel).toBe("nomic-embed-text");
+  });
+});

@@ -22,7 +22,7 @@ import { DrizzleRunStore } from "./store.js";
 import { buildProviders } from "./providers/index.js";
 import { AgentTracing, initTracing } from "./tracing.js";
 import { buildRegistry, SYSTEM_PROMPT } from "./tools.js";
-import { createOllamaEmbedder } from "./services/embeddings.js";
+import { createEmbedder } from "@triage/embeddings";
 import { createPgTriageServices, type Queryable } from "./services/pg-triage-services.js";
 import { loadPricing } from "./pricing.js";
 
@@ -53,7 +53,8 @@ export function createAgentRuntime(env: NodeJS.ProcessEnv = process.env): AgentR
 
   const services = createPgTriageServices({
     db: pool as unknown as Queryable,
-    embed: createOllamaEmbedder({ baseUrl: env.OLLAMA_URL, model: env.OLLAMA_EMBED_MODEL }),
+    // `env` rather than process.env: createAgentRuntime takes it for testability.
+    embed: createEmbedder({ env }),
     minSimilarity: env.RETRIEVAL_MIN_SIM ? Number(env.RETRIEVAL_MIN_SIM) : undefined,
     ticketMinSimilarity: env.RETRIEVAL_TICKET_MIN_SIM
       ? Number(env.RETRIEVAL_TICKET_MIN_SIM)

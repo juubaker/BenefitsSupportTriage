@@ -10,7 +10,7 @@ import pg from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 
 import { createPgTriageServices } from "./services/pg-triage-services.js";
-import { createOllamaEmbedder } from "./services/embeddings.js";
+import { createEmbedder } from "@triage/embeddings";
 import { buildRegistry, SYSTEM_PROMPT } from "./tools.js";
 import { buildProviders } from "./providers/index.js";
 import { AgentHarness } from "./harness.js";
@@ -23,12 +23,12 @@ const { Pool } = pg;
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const db = drizzle(pool);
 
-// Ollama embedder (nomic-embed-text by default). Option keys per embeddings.ts —
-// adjust if createOllamaEmbedder expects different field names.
-const embed = createOllamaEmbedder({
-  model: process.env.EMBED_MODEL ?? "nomic-embed-text",
-  baseUrl: process.env.OLLAMA_BASE_URL ?? "http://localhost:11434",
-});
+// One embedder for the repo. This read EMBED_MODEL and OLLAMA_BASE_URL, which
+// .env.example does not document for embedding — and OLLAMA_BASE_URL is the
+// chat provider's variable, so pointing Ollama's chat endpoint elsewhere
+// silently moved the embedder too. It now reads OLLAMA_URL and
+// OLLAMA_EMBED_MODEL, as the rest of the repo and the docs do.
+const embed = createEmbedder();
 
 // Factory: bind services (and thus the registry) per ticket.
 const servicesFactory = createPgTriageServices({ db: pool, embed });

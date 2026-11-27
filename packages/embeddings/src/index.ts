@@ -45,7 +45,17 @@ export interface EmbedClient {
 }
 
 export interface CreateEmbedClientOptions {
-  /** Overrides on top of the environment. */
+  /**
+   * Which environment to read. createAgentRuntime takes an `env` parameter so
+   * it can be driven from something other than process.env in tests, and that
+   * only works if the embedder can be pointed at the same object.
+   */
+  env?: NodeJS.ProcessEnv;
+  /**
+   * Explicit overrides on top of the environment. Undefined values are
+   * ignored rather than overriding — `{ ollamaUrl: env.OLLAMA_URL }` where
+   * that variable is unset would otherwise blank out the default.
+   */
   config?: Partial<EmbedConfig>;
   /** Injectable for tests; defaults to global fetch. */
   fetchImpl?: typeof fetch;
@@ -70,7 +80,10 @@ function assertWidth(vec: number[], config: EmbedConfig, model: string): number[
 }
 
 export function createEmbedClient(options: CreateEmbedClientOptions = {}): EmbedClient {
-  const config: EmbedConfig = { ...readEmbedConfig(), ...options.config };
+  const defined = Object.fromEntries(
+    Object.entries(options.config ?? {}).filter(([, v]) => v !== undefined),
+  ) as Partial<EmbedConfig>;
+  const config: EmbedConfig = { ...readEmbedConfig(options.env), ...defined };
   const doFetch = options.fetchImpl ?? fetch;
   const model = config.provider === "voyage" ? config.voyageModel : config.ollamaModel;
 

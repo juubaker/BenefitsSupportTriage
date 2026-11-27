@@ -54,13 +54,13 @@ import { sql, eq, desc } from "drizzle-orm";
 // which the local copy did not: a model mismatch used to return meaningless
 // nearest neighbours instead of failing.
 //
-// Imported from the agent's build rather than as a package dependency: the two
-// package trees disagree on Vitest majors, and a file: link makes npm fail
-// while reconciling their peer sets. agent/package.json declares the exports
-// map this should use once the versions are aligned and a workspace lands.
-import { createOllamaEmbedder } from "../agent/dist/src/services/index.js";
+// A package dependency now, not a reach into agent/dist. The note that used
+// to sit here said to switch "once the versions are aligned and a workspace
+// lands" — both have happened, so this no longer needs the agent built to
+// embed a query.
+import { createEmbedder } from "@triage/embeddings";
 
-const embed = createOllamaEmbedder();
+const embed = createEmbedder();
 import { readLatestEvalReport, selectMetric } from "./eval.js";
 import { runTriagePipeline } from "./triage.js"; // your existing agent-loop logic, extracted
 

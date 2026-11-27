@@ -15,7 +15,7 @@
  */
 
 import type { TriageServices } from "../tools.js";
-import { toVectorLiteral, type Embedder } from "./embeddings.js";
+import { toVectorLiteral, type Embedder } from "@triage/embeddings";
 
 export interface QueryResult<R> {
   rows: R[];
