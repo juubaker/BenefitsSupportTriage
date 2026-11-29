@@ -86,13 +86,28 @@ def _as_list(v) -> list[dict]:
 def _extract_ids(summary: str) -> set[str]:
     """Chunk/ticket ids as the tools write them into agent_steps summaries.
 
-    Policy chunks are "chunk-" plus one or more dash-separated segments
-    (chunk-qle-12 from chunk_key, chunk-312 from the serial-id fallback);
-    resolved tickets are R-nnnn.
+    Both corpora key the same way: a prefix plus one or more dash-separated
+    lowercase/digit segments.
+
+        chunk-qle-12            policy_chunks.chunk_key
+        chunk-312               policy chunk serial-id fallback
+        R-spouse-job-loss       resolved_tickets.ticket_key
+        R-183                   resolved ticket serial-id fallback
+
+    The ticket branch used to be `R-\\d+`, matching only the serial fallback.
+    That was correct until stable ticket keys landed, and then it silently
+    inverted retrieval_grounding: a run that cited R-spouse-job-loss had its
+    own retrieved id treated as absent, so every legitimate ticket citation
+    scored as hallucinated. It cost a nightly at 17/40 with nine metrics still
+    at 1.0 — the metric was right and its input was wrong, which is the
+    hardest version of this to read off a scorecard.
+
+    Keep the two branches symmetrical rather than special-casing digits, so
+    the next key format change does not need this function touched again.
     """
     import re
 
-    return set(re.findall(r"\b(?:chunk-[a-z0-9]+(?:-[a-z0-9]+)*|R-\d+)\b", summary))
+    return set(re.findall(r"\b(?:chunk|R)-[a-z0-9]+(?:-[a-z0-9]+)*\b", summary))
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +179,32 @@ Respond with ONLY a JSON object:
 {{"score": <float>, "reason": "<one sentence>"}}"""
 
 
+def _parse_judge_json(raw: str) -> dict:
+    """The first JSON object in the judge's reply.
+
+    A local judge under format="json" mostly returns a bare object, but not
+    always: it may fence it, prefix the fence with "json", or append a
+    sentence of commentary after the closing brace. json.loads() rejects the
+    whole reply for trailing content, which scored a usable 0.8 as a failure.
+
+    raw_decode stops at the end of the first value, so trailing prose is
+    ignored. Genuinely truncated output still raises, which is correct — a cut
+    reply is not a judgement.
+    """
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text[3:].removeprefix("json").strip()
+        if text.endswith("```"):
+            text = text[:-3].strip()
+    start = text.find("{")
+    if start == -1:
+        raise json.JSONDecodeError("no JSON object in judge output", text, 0)
+    parsed, _end = json.JSONDecoder().raw_decode(text, start)
+    if not isinstance(parsed, dict):
+        raise TypeError(f"judge returned {type(parsed).__name__}, not an object")
+    return parsed
+
+
 def reasoning_quality(
     case: GoldenCase,
     scratchpad: str,
@@ -195,11 +236,16 @@ def reasoning_quality(
     )
     raw = judge_call(prompt)
     try:
-        parsed = json.loads(raw.strip().strip("`").removeprefix("json").strip())
+        parsed = _parse_judge_json(raw)
         score = float(parsed["score"])
         reason = parsed.get("reason", "")
-    except (json.JSONDecodeError, KeyError, ValueError):
-        return MetricResult("reasoning_quality", 0.0, False, f"unparseable judge output: {raw[:80]}")
+    except (json.JSONDecodeError, KeyError, ValueError, TypeError):
+        # 300, not 80: base-08 failed here with output that began
+        # {"score": 0.8, "reason": "The agent's reasoning is mostly evidence-
+        # based, b — and the truncation hid whether the JSON was malformed,
+        # trailing-padded or simply cut off. A detail that cannot distinguish
+        # those sends you back for another full suite run to find out.
+        return MetricResult("reasoning_quality", 0.0, False, f"unparseable judge output: {raw[:300]!r}")
     return MetricResult("reasoning_quality", score, score >= threshold, reason)
 
 

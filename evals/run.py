@@ -70,17 +70,26 @@ def observed_providers(conn, run_id: str) -> tuple[str, str, tuple[str, ...]]:
     return requested or "", model or "", tuple(sorted(observed or ()))
 
 
-def preflight(deps: "RunnerDeps") -> str | None:
+def preflight(deps: "RunnerDeps", app_url: str | None = None) -> str | None:
     """Check the app and the DB answer before spending a suite on finding out.
 
     A wrong APP_URL surfaced as eighty lines of urllib3 traceback on case one,
     with the actual problem — port 3000 in wiring.py against a server on 3001 —
     named only in the innermost frame. Returns a one-line problem description,
     or None when everything answers.
+
+    `app_url` comes from wiring.APP_URL, which is the URL the suite will
+    actually post to. Re-deriving it from the environment here was worse than
+    not checking at all: wiring.py is gitignored, so a stale local copy kept
+    its 3000 default while this check read AGENT_APP_URL's 3001 and reported
+    "preflight ok — app http://localhost:3001". The suite then dialled 3000
+    and died on case one with the traceback this function exists to prevent.
+    A preflight that validates a different target than the run is a preflight
+    that lies.
     """
     import os as _os
 
-    app_url = _os.environ.get("AGENT_APP_URL", "http://localhost:3001")
+    app_url = app_url or _os.environ.get("AGENT_APP_URL", "http://localhost:3001")
 
     try:
         with deps.conn.cursor() as cur:
@@ -99,10 +108,11 @@ def preflight(deps: "RunnerDeps") -> str | None:
         resp = requests.get(f"{app_url}/api/health", timeout=5)
     except Exception as err:  # noqa: BLE001
         return (
-            f"app unreachable at {app_url} ({type(err).__name__}). "
-            "Set AGENT_APP_URL to the port the server actually listens on "
-            "(the dev server defaults to 3001, wiring.py's default is 3000), "
-            "and check that `npm run dev` is up."
+            f"app unreachable at {app_url} ({type(err).__name__}) — this is the URL "
+            "wiring.py will post to. Check that `npm run dev` is up, and that "
+            "wiring.py's APP_URL names the port the server listens on (the dev "
+            "server uses 3001; copies made from an older wiring.example.py "
+            "default to 3000). AGENT_APP_URL overrides it."
         )
     if resp.status_code != 200:
         return f"{app_url}/api/health returned {resp.status_code}"
@@ -325,14 +335,16 @@ def main(argv: list[str] | None = None) -> int:
     # Wiring left to the deployment: construct psycopg conn, an HTTP trigger to
     # POST /api/triage (returning the run_id from the run_started event), and —
     # for nightly — the judge_call closure. See eval/README.md.
-    from wiring import build_runner_deps  # type: ignore
+    import wiring  # type: ignore
 
-    deps = build_runner_deps(with_judge=(suite is Suite.NIGHTLY))
+    deps = wiring.build_runner_deps(with_judge=(suite is Suite.NIGHTLY))
     # Assigned rather than passed, so an existing wiring.py keeps its signature.
     deps.provider = args.provider
 
     if not args.skip_preflight:
-        problem = preflight(deps)
+        # getattr, not wiring.APP_URL: a wiring.py predating that constant
+        # should still preflight against the environment rather than crash.
+        problem = preflight(deps, getattr(wiring, "APP_URL", None))
         if problem:
             print(f"PREFLIGHT FAILED: {problem}", file=sys.stderr)
             return 2

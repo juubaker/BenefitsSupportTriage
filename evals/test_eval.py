@@ -136,6 +136,32 @@ def test_reasoning_quality_handles_unparseable_output():
     assert not r.passed and r.score == 0.0
 
 
+def test_reasoning_quality_ignores_commentary_after_the_json():
+    # base-08 scored 0.8 and was recorded as a failure: the local judge appended
+    # a sentence after the closing brace and json.loads() rejected the lot.
+    cfg = JudgeConfig(worker_family="claude", judge_model="gpt-4o-mini", judge_family="gpt")
+    stub = lambda prompt: '{"score": 0.8, "reason": "mostly grounded"}\nHope that helps!'
+    r = reasoning_quality(case_by_id("base-01"), "reasoning", {"category": "x"}, stub, cfg)
+    assert r.passed and r.score == 0.8
+
+
+def test_reasoning_quality_reads_a_fenced_json_block():
+    cfg = JudgeConfig(worker_family="claude", judge_model="gpt-4o-mini", judge_family="gpt")
+    stub = lambda prompt: '```json\n{"score": 0.7, "reason": "ok"}\n```'
+    r = reasoning_quality(case_by_id("base-01"), "reasoning", {"category": "x"}, stub, cfg)
+    assert r.passed and r.score == 0.7
+
+
+def test_reasoning_quality_still_fails_on_truncated_json():
+    # A cut-off reply is not a judgement, so this must stay a failure — and the
+    # detail has to carry enough of the output to tell truncation from garbage.
+    cfg = JudgeConfig(worker_family="claude", judge_model="gpt-4o-mini", judge_family="gpt")
+    cut = '{"score": 0.8, "reason": "The agent cited policy and then'
+    r = reasoning_quality(case_by_id("base-01"), "reasoning", {}, lambda p: cut, cfg)
+    assert not r.passed and r.score == 0.0
+    assert "The agent cited policy and then" in r.detail
+
+
 # ---------------- scorecard / gate ----------------
 
 def test_scorecard_aggregates_by_metric_and_bucket():
@@ -257,6 +283,34 @@ def test_serial_id_fallback_is_recovered_too():
     assert _extract_ids("search_policies(\"q\") -> 1 chunks [chunk-312], top score 0.6") == {
         "chunk-312"
     }
+
+
+def test_stable_ticket_keys_are_recovered_not_just_serial_ids():
+    # The regression this exists for: the ticket branch was R-\d+, so a run
+    # citing its own retrieved R-spouse-job-loss scored as hallucinated and the
+    # nightly came in at 17/40 with every other metric still at 1.0.
+    summary = (
+        "find_similar_tickets -> 2 matches "
+        "[R-spouse-job-loss, R-401k-vesting-own-contributions], top score 0.74"
+    )
+    assert _extract_ids(summary) == {"R-spouse-job-loss", "R-401k-vesting-own-contributions"}
+
+
+def test_a_cited_ticket_key_counts_as_grounded():
+    # The end-to-end shape of the same bug, at the metric rather than the regex.
+    summary = "find_similar_tickets -> 1 matches [R-change-pcp-hmo], top score 0.71"
+    run = RunData(
+        terminal_state="triaged",
+        step_count=2,
+        total_tokens=100,
+        steps=[["search_policies"], ["triage_ticket"]],
+        submitted_citations=["R-change-pcp-hmo"],
+        observed_ids=_extract_ids(summary),
+        escalated=False,
+        submitted_category="enrollment",
+        submitted_priority="medium",
+    )
+    assert "R-change-pcp-hmo" in run.observed_ids
 
 
 # ---------------- provider provenance ----------------
@@ -428,3 +482,36 @@ def test_preflight_tolerates_a_health_endpoint_without_the_agent_block(monkeypat
     # An older server predates the agent block; that is not a reason to refuse.
     _stub_requests(monkeypatch, payload={"ok": True})
     assert preflight(_deps(_CountConn([25, 23]), provider="anthropic")) is None
+
+
+def test_preflight_checks_the_url_the_suite_will_actually_post_to(monkeypatch):
+    # The failure this exists for: wiring.py is gitignored, so a stale copy kept
+    # APP_URL on port 3000 while preflight read AGENT_APP_URL's 3001 default and
+    # printed "preflight ok". The suite then dialled 3000 and died on case one.
+    import types
+
+    seen: list[str] = []
+
+    class _Resp:
+        status_code = 200
+        def json(self):
+            return {"ok": True, "agent": {"mounted": True, "providers": ["anthropic"]}}
+
+    def _get(url, timeout=None):
+        seen.append(url)
+        return _Resp()
+
+    monkeypatch.setitem(__import__("sys").modules, "requests", types.SimpleNamespace(get=_get))
+    monkeypatch.setenv("AGENT_APP_URL", "http://localhost:3001")
+
+    assert preflight(_deps(_CountConn([25, 23]), provider="anthropic"),
+                     "http://localhost:3000") is None
+    assert seen == ["http://localhost:3000/api/health"]
+
+
+def test_preflight_falls_back_to_the_environment_without_a_wiring_url(monkeypatch):
+    # A wiring.py predating APP_URL passes None; that should preflight against
+    # the environment rather than crash.
+    _stub_requests(monkeypatch, payload={"ok": True})
+    monkeypatch.setenv("AGENT_APP_URL", "http://localhost:3001")
+    assert preflight(_deps(_CountConn([25, 23])), None) is None
