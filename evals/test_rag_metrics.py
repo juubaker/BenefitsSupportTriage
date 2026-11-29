@@ -30,6 +30,19 @@ import json
 import pathlib
 
 import pytest
+
+# Every test here posts to a running Express server and calls a judge model, so
+# it is opt-in: `pytest -q -m integration`. See pytest.ini — a plain `pytest -q`
+# used to fail 15 tests on a stopped app, which is not information about the
+# code and masked whether a harness change was sound.
+pytestmark = pytest.mark.integration
+
+# Skipped rather than an import error when deepeval is absent. Collection
+# imports every module even for deselected tests, so without this a machine or
+# CI job without deepeval installed cannot run the unit tests at all — the
+# failure arrives as "1 error during collection", which reads like a broken
+# test file rather than a missing optional dependency.
+pytest.importorskip("deepeval", reason="pip install deepeval to run the RAG metrics")
 from deepeval import assert_test
 from deepeval.metrics import (
     ContextualPrecisionMetric,

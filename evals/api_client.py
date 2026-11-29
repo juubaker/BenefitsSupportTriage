@@ -13,7 +13,18 @@ import time
 
 import requests
 
-BASE_URL = os.environ.get("TRIAGE_API_URL", "http://localhost:3000")
+# The dev server listens on 3001 (server/index.js: PORT ?? 3001). This said
+# 3000 and produced "Connection refused" against a server that was running.
+#
+# AGENT_APP_URL is read as a fallback because it is the name run.py's preflight
+# and wiring.py already use; three environment variables for one URL is how
+# the ports drifted apart in the first place. TRIAGE_API_URL still wins, so an
+# existing setup that sets it keeps working.
+BASE_URL = (
+    os.environ.get("TRIAGE_API_URL")
+    or os.environ.get("AGENT_APP_URL")
+    or "http://localhost:3001"
+)
 ENDPOINT = os.environ.get("TRIAGE_API_ENDPOINT", "/api/triage")
 TIMEOUT_S = int(os.environ.get("TRIAGE_API_TIMEOUT", "60"))
 RETRIES = 2
