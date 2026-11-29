@@ -1,7 +1,9 @@
 import { cosineDistance, desc, gt, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { policyChunks, resolvedTickets } from "../db/schema.js";
-import { embed } from "./embeddings.js";
+import { createEmbedder } from "@triage/embeddings";
+
+const embed = createEmbedder();
 import { PRECEDENT_K, POLICY_K, MIN_SIMILARITY } from "./config.js";
 
 export interface PolicyHit {

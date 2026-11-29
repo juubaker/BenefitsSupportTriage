@@ -18,9 +18,10 @@ import { eq, isNull } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { policyChunks, resolvedTickets } from "../db/schema.js";
 import { chunkText } from "../lib/chunk.js";
-import { embed } from "../lib/embeddings.js";
+import { createEmbedder } from "@triage/embeddings";
 
 const DOCS_DIR = join(import.meta.dirname, "..", "docs");
+const embed = createEmbedder();
 const POLICY_DIR = join(DOCS_DIR, "policies");
 
 async function ingestPolicies() {

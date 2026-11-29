@@ -8,7 +8,16 @@ import {
   uniqueIndex,
   real,
 } from "drizzle-orm/pg-core";
-import { EMBED_DIM } from "../lib/config.js";
+/**
+ * The schema's vector width comes from the package CONSTANT, not from the
+ * configured width, deliberately. config.EMBED_DIM honours the EMBED_DIM
+ * variable, and a column whose size depended on the environment would make
+ * `drizzle-kit generate` emit a different migration depending on the shell it
+ * ran in. A configured width that disagrees with this column is caught at
+ * embed time instead, by the check in @triage/embeddings, with a message
+ * saying to re-ingest or fix the width.
+ */
+import { DEFAULT_DIMENSIONS as EMBED_DIM } from "@triage/embeddings";
 
 /**
  * PRECEDENT CORPUS

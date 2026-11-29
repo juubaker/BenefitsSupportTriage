@@ -61,7 +61,7 @@ mounts its SSE route, and the reviewer UI's agent panel streams from it. See
 | `src/index.ts` | MCP server: tools, resources, prompt |
 | `agent/` | v2 agent: harness, loop, budgeter, registry, tracing, providers, graph layer, pgvector services. Own `package.json` |
 | `rag/` | Corpus schema, chunking and ingest pipeline. Own `package.json` |
-| `packages/embeddings/` | One embedding client for every consumer: Ollama and Voyage, single and batch, with the corpus width validated |
+| `packages/embeddings/` | The embedding client, used by the agent, the ingest pipeline, the v1 server and the MCP server: Ollama and Voyage, single and batch, with the corpus width validated |
 | `evals/` | Python eval sidecar: ten metrics over 40 golden cases, plus `policy_floor.py` and `ticket_floor.py`, which measure what the retrieval thresholds can actually reach |
 | `observability/` | OTel collector, Jaeger and Prometheus compose stack |
 | `docs/demo.md` | End-to-end walkthrough of the running system |

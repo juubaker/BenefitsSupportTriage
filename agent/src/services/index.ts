@@ -11,10 +11,10 @@
  */
 
 import { Pool } from "pg";
-import { createOllamaEmbedder } from "./embeddings.js";
+import { createEmbedder } from "@triage/embeddings";
 import { createPgTriageServices, type PgTriageServicesFactory, type Queryable } from "./pg-triage-services.js";
 
-export * from "./embeddings.js";
+export * from "@triage/embeddings";
 export * from "./pg-triage-services.js";
 
 export interface BuiltServices {
@@ -31,10 +31,7 @@ export function buildTriageServices(env: NodeJS.ProcessEnv = process.env): Built
   const pool = new Pool({ connectionString });
   const services = createPgTriageServices({
     db: pool as unknown as Queryable,
-    embed: createOllamaEmbedder({
-      baseUrl: env.OLLAMA_URL,
-      model: env.OLLAMA_EMBED_MODEL,
-    }),
+    embed: createEmbedder({ env }),
     minSimilarity: env.RETRIEVAL_MIN_SIM ? Number(env.RETRIEVAL_MIN_SIM) : undefined,
   });
 

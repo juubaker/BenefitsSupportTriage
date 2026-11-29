@@ -6,7 +6,13 @@
 // exactly like your classify/draft routes. Pure orchestration + injected deps,
 // so it's unit-testable without Postgres or a live LLM.
 
-import { embed, toVectorLiteral } from "./embed.js";
+// One embedder for the whole repo (packages/embeddings). The local copy this
+// replaced had no width validation, so a model change would have produced
+// vectors the corpus cannot be compared with and no error until the results
+// looked wrong.
+import { createEmbedder, toVectorLiteral } from "@triage/embeddings";
+
+const embed = createEmbedder();
 
 const POLICY_K = Number(process.env.POLICY_K ?? 5);
 const PRECEDENT_K = Number(process.env.PRECEDENT_K ?? 3);

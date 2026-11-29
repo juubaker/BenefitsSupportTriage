@@ -6,7 +6,7 @@ import {
   type Queryable,
   type QueryResult,
 } from "../src/services/pg-triage-services.js";
-import { createOllamaEmbedder, toVectorLiteral } from "../src/services/embeddings.js";
+import { createEmbedClient, toVectorLiteral } from "@triage/embeddings";
 import {
   buildRegistry,
   SYSTEM_PROMPT,
@@ -155,20 +155,24 @@ describe("createPgTriageServices", () => {
   });
 });
 
-describe("createOllamaEmbedder", () => {
+describe("the shared embedder, as the agent uses it", () => {
+  // The implementation and its own tests live in packages/embeddings. These
+  // two stay here because they are the properties the agent depends on: the
+  // width check, and an error that names the status. If the shared package
+  // ever loses them, the agent's retrieval breaks and this is where it shows.
   it("rejects a vector whose width does not match the corpus", async () => {
     const fetchImpl = (async () =>
       new Response(JSON.stringify({ embedding: [0.1, 0.2] }), { status: 200 })) as unknown as typeof fetch;
-    const embedder = createOllamaEmbedder({ fetchImpl, dimensions: 768 });
+    const { embed } = createEmbedClient({ fetchImpl, config: { dimensions: 768 } });
 
-    await expect(embedder("hello")).rejects.toThrow(/does not match corpus width 768/);
+    await expect(embed("hello")).rejects.toThrow(/does not match corpus width 768/);
   });
 
   it("surfaces a failed embed call with its status", async () => {
     const fetchImpl = (async () => new Response("model not found", { status: 404 })) as unknown as typeof fetch;
-    const embedder = createOllamaEmbedder({ fetchImpl });
+    const { embed } = createEmbedClient({ fetchImpl });
 
-    await expect(embedder("hello")).rejects.toThrow(/Ollama embed failed \(404\)/);
+    await expect(embed("hello")).rejects.toThrow(/Ollama embed failed \(404\)/);
   });
 });
 

@@ -1,29 +1,33 @@
 /**
  * Central config for the RAG layer.
  *
- * EMBED_DIM MUST match the embedding model you use. If you switch models you
- * must (a) change this number, (b) change the vector(...) dimension in the
- * Drizzle schema, and (c) re-run ingest so every row is re-embedded. Vectors
- * of different dimensions cannot be compared.
+ * Embedding settings now come from @triage/embeddings, which the agent and the
+ * v1 server read too. They are re-exported here so existing imports keep
+ * working — and so there is no second place to change the width. EMBED_DIM
+ * sizes the vector(...) column in db/schema.ts, so a value that disagrees with
+ * what the embedder produces is a corpus that cannot be queried.
+ *
+ * Changing the model still means changing three things together: the width
+ * (DEFAULT_DIMENSIONS in the package, or the EMBED_DIM variable at runtime),
+ * the schema's vector(...) column, and a re-ingest so every stored row is
+ * re-embedded. db/schema.ts reads the package constant rather than this value,
+ * so the schema stays the same whatever the environment says; a disagreement
+ * surfaces at embed time rather than as a surprise migration.
  *
  *   nomic-embed-text (Ollama, default) -> 768
  *   mxbai-embed-large (Ollama)         -> 1024
  *   voyage-3 (Voyage AI)               -> 1024
  *   text-embedding-3-small (OpenAI)    -> 1536
  */
-export const EMBED_DIM = 768;
+import { readEmbedConfig } from "@triage/embeddings";
 
-// "ollama" (local, free, offline) or "voyage" (hosted, higher quality).
-export const EMBED_PROVIDER = (process.env.EMBED_PROVIDER ?? "ollama") as
-  | "ollama"
-  | "voyage";
+const embedding = readEmbedConfig();
 
-export const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://localhost:11434";
-export const OLLAMA_EMBED_MODEL =
-  process.env.OLLAMA_EMBED_MODEL ?? "nomic-embed-text";
-
-export const VOYAGE_EMBED_MODEL =
-  process.env.VOYAGE_EMBED_MODEL ?? "voyage-3";
+export const EMBED_DIM = embedding.dimensions;
+export const EMBED_PROVIDER = embedding.provider;
+export const OLLAMA_URL = embedding.ollamaUrl;
+export const OLLAMA_EMBED_MODEL = embedding.ollamaModel;
+export const VOYAGE_EMBED_MODEL = embedding.voyageModel;
 
 // Drafting model (Anthropic).
 export const DRAFT_MODEL = process.env.DRAFT_MODEL ?? "claude-sonnet-4-6";
