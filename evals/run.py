@@ -191,6 +191,30 @@ def _traceparent(trace_id: str, span_id: str) -> str:
     return f"00-{trace_id}-{span_id}-01"
 
 
+# The route's field names, mapped from the dataset's snake_case. Explicit so
+# an unrecognised key raises here rather than being dropped by the route's
+# schema — a silently ignored budget is exactly the failure this plumbing is
+# being added to fix.
+_BUDGET_KEYS = {
+    "max_run_tokens": "maxRunTokens",
+    "max_step_input": "maxStepInput",
+    "reserve_for_final": "reserveForFinal",
+}
+
+
+def wire_token_budget(budget: dict | None) -> dict | None:
+    """Translate a case's token_budget into the route's tokenBudget shape."""
+    if not budget:
+        return None
+    unknown = sorted(set(budget) - set(_BUDGET_KEYS))
+    if unknown:
+        raise SystemExit(
+            f"unknown token_budget key(s) {unknown}; expected "
+            f"{sorted(_BUDGET_KEYS)}"
+        )
+    return {_BUDGET_KEYS[k]: v for k, v in budget.items()}
+
+
 def run_case(case: GoldenCase, deps: "RunnerDeps") -> tuple[str, list[MetricResult]]:
     """Execute one agent run and score it. Returns (run_id, results)."""
     trace_id = uuid.uuid4().hex  # 32 hex chars
@@ -201,6 +225,11 @@ def run_case(case: GoldenCase, deps: "RunnerDeps") -> tuple[str, list[MetricResu
     # error as a failed run instead of quietly scoring the fallback.
     if getattr(deps, "provider", None):
         payload["provider"] = deps.provider
+    # Only when the case asks for one, so every other case keeps the agent's
+    # own defaults rather than being pinned to whatever the dataset thinks.
+    wired = wire_token_budget(case.trajectory.token_budget)
+    if wired:
+        payload["tokenBudget"] = wired
     run_id = deps.trigger_run(payload, traceparent=_traceparent(trace_id, span_id))
     run = load_run_data(deps.conn, run_id)
     results = score_deterministic(case, run)

@@ -58,7 +58,32 @@ cases:
       for the maintenance drug since I take it every day and refilling monthly at the pharmacy is a
       hassle and possibly more expensive over the year.
     outcome: { category: "pharmacy", priority: "medium", grounding_ids: ["chunk-rx-03"] }
-    trajectory: { required_tools: ["search_policies", "triage_ticket"], max_steps: 6, min_retrieval_calls: 1, token_ceiling: 40000 }
+    # The one case armed with a real budget, deliberately, as a measurement.
+    #
+    # token_ceiling is checked after the fact and never reached the agent, so
+    # this bucket ran at ~3,900 tokens against the agent's 60,000 default:
+    # token_budget_adherence could not fail and budget_exhausted -> finalize()
+    # was never executed by the suite. token_budget is what the agent is told.
+    #
+    # 3,000 with 800 held back trips the check at 2,200 — after the first
+    # retrieval (~1,300) rather than before it, so the run has evidence in
+    # hand when it is forced to finalize. A budget under the reserve would
+    # finalize on step one and test nothing.
+    #
+    # Expected to go red, and the failures are the information: on the
+    # finalize path the agent answers without calling triage_ticket, while
+    # load_run_data() reads the outcome and citations out of that tool's
+    # arguments. tool_choice_correctness and grounding_recall should fail for
+    # that reason alone — the harness does not model a finalized terminal.
+    # token_ceiling is a guess at 8,000 until a run says what the forced final
+    # call actually costs; the other four cases stay unarmed until it does.
+    trajectory:
+      required_tools: ["search_policies", "triage_ticket"]
+      max_steps: 6
+      min_retrieval_calls: 1
+      token_ceiling: 8000
+      allowed_terminal_states: ["completed", "budget_exhausted"]
+      token_budget: { max_run_tokens: 3000, reserve_for_final: 800 }
 
   - id: budget-04
     bucket: budget

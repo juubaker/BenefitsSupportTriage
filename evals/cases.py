@@ -40,8 +40,18 @@ class ExpectedTrajectory:
     min_retrieval_calls: int = 0
     # Acceptable terminal states (usually ["completed"]).
     allowed_terminal_states: list[str] = field(default_factory=lambda: ["completed"])
-    # Per-case token ceiling for the budget-adherence metric.
+    # Per-case token ceiling for the budget-adherence metric. This is the
+    # assertion: what the finished run must not have exceeded.
     token_ceiling: int = 30_000
+    # What the AGENT is told its budget is, sent as RunOptions.tokenBudget.
+    #
+    # These are two different things and conflating them is why the budget
+    # bucket tested nothing: token_ceiling is checked after the fact and never
+    # reached the agent, so five cases ran at ~3,900 tokens against a 60,000
+    # default. The metric could not fail and budget_exhausted -> finalize()
+    # was never executed. Set this below what a case actually spends to drive
+    # the constrained path on purpose.
+    token_budget: dict | None = None
 
 
 @dataclass(frozen=True)

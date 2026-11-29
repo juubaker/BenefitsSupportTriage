@@ -235,3 +235,94 @@ describe("error reporting", () => {
     spy.mockRestore();
   });
 });
+
+describe("caller-supplied token budget", () => {
+  /** A stand-in harness that records the RunOptions the route builds. */
+  function recordingHarness() {
+    const seen: Record<string, unknown>[] = [];
+    const harness = {
+      async *run(_ticket: unknown, opts: Record<string, unknown>) {
+        seen.push(opts);
+        yield { type: "terminal", state: "completed", result: FINAL };
+      },
+    };
+    return { harness, seen };
+  }
+
+  async function serveWith(harness: unknown) {
+    const app = express();
+    app.use(express.json());
+    app.use(triageRouter(harness as AgentHarness));
+    const server: Server = await new Promise((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+    const { port } = server.address() as { port: number };
+    return { url: `http://127.0.0.1:${port}/api/triage`, server };
+  }
+
+  it("forwards a budget to the harness, so a constrained run can be driven on purpose", async () => {
+    // RunOptions.tokenBudget always existed but nothing could reach it over
+    // HTTP, so the eval suite's budget bucket set a ceiling the agent never
+    // saw: those cases ran at ~3,900 tokens against the 60,000 default and
+    // budget_exhausted -> finalize() was never executed.
+    const { harness, seen } = recordingHarness();
+    const { url, server } = await serveWith(harness);
+    open = server;
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...TICKET, tokenBudget: { maxRunTokens: 3000, reserveForFinal: 800 } }),
+    });
+    await res.text();
+
+    expect(seen[0].tokenBudget).toEqual({ maxRunTokens: 3000, reserveForFinal: 800 });
+  });
+
+  it("omits the key entirely when no budget is sent", async () => {
+    // The harness spreads a partial budget over DEFAULT_BUDGET, so passing
+    // tokenBudget: undefined would blank the defaults it should leave alone.
+    const { harness, seen } = recordingHarness();
+    const { url, server } = await serveWith(harness);
+    open = server;
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(TICKET),
+    });
+    await res.text();
+
+    expect("tokenBudget" in seen[0]).toBe(false);
+  });
+
+  it("refuses a reserve that is not smaller than the run budget", async () => {
+    // Otherwise the exhaustion check trips at or below zero and the run
+    // finalizes on step one, before any retrieval — which tests nothing.
+    const { harness } = recordingHarness();
+    const { url, server } = await serveWith(harness);
+    open = server;
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...TICKET, tokenBudget: { maxRunTokens: 800, reserveForFinal: 800 } }),
+    });
+
+    expect(res.status).toBe(400);
+  });
+
+  it("refuses a budget too small to run at all", async () => {
+    const { harness } = recordingHarness();
+    const { url, server } = await serveWith(harness);
+    open = server;
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...TICKET, tokenBudget: { maxRunTokens: 10 } }),
+    });
+
+    expect(res.status).toBe(400);
+  });
+});

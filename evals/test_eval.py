@@ -612,3 +612,49 @@ def test_an_unknown_case_id_fails_before_any_run():
     import run as run_mod
     with pytest.raises(SystemExit, match="no such case"):
         run_mod.execute_suite(Suite.NIGHTLY, deps=None, only=("no-such-case",))
+
+
+# ---------------- caller-supplied token budget ----------------
+
+def test_token_budget_is_translated_to_the_route_field_names():
+    from run import wire_token_budget
+    assert wire_token_budget({"max_run_tokens": 3000, "reserve_for_final": 800}) == {
+        "maxRunTokens": 3000,
+        "reserveForFinal": 800,
+    }
+
+
+def test_no_budget_means_no_budget_key():
+    # Every unarmed case must keep the agent's own defaults rather than being
+    # pinned to whatever the dataset happens to think.
+    from run import wire_token_budget
+    assert wire_token_budget(None) is None
+    assert wire_token_budget({}) is None
+
+
+def test_a_misspelled_budget_key_is_rejected_rather_than_dropped():
+    # The route's schema would ignore an unknown field, and a silently ignored
+    # budget is exactly the failure this plumbing exists to fix.
+    from run import wire_token_budget
+    with pytest.raises(SystemExit, match="unknown token_budget key"):
+        wire_token_budget({"maxRunTokens": 3000})
+
+
+def test_only_the_measurement_case_is_armed_with_a_budget():
+    # Deliberately one case: a budget-exhausted run answers without calling
+    # triage_ticket, and load_run_data reads the outcome out of that tool's
+    # arguments — so arming all five before the harness models a finalized
+    # terminal would turn the bucket red for reasons that are not the agent's.
+    armed = {c.id: c.trajectory.token_budget for c in load_cases() if c.trajectory.token_budget}
+    assert set(armed) == {"budget-03"}, (
+        "arm one case, measure what a forced finalize costs, then decide: "
+        f"currently armed {sorted(armed)}"
+    )
+
+
+def test_an_armed_case_accepts_the_budget_exhausted_terminal():
+    # Otherwise loop_discipline fails for reaching the state the budget was
+    # set to produce, which is not a finding.
+    case = next(c for c in load_cases() if c.id == "budget-03")
+    assert "budget_exhausted" in case.trajectory.allowed_terminal_states
+    assert case.trajectory.token_budget["reserve_for_final"] < case.trajectory.token_budget["max_run_tokens"]
