@@ -160,3 +160,29 @@ def test_the_rubric_warns_that_form_is_not_the_test():
     guidance = _priority_guidance().lower()
     assert "not by the form of the question" in guidance
     assert "the same words can be either" in guidance
+
+
+def test_the_guidance_states_which_band_an_open_enrollment_ticket_sits_in():
+    """medium and high could both be read onto an open-enrollment ticket.
+
+    medium says "nothing expires if they wait"; high says "a deadline is
+    running ... a new hire's enrollment window". Open enrollment satisfies
+    either reading, and with the rule unstated the model split both ways on
+    one bucket: budget-03 came back low and budget-05 came back high, both
+    labelled medium, and which of the two failed moved from run to run.
+
+    The rule is that a deadline must belong to this employee — every high
+    example does — while open enrollment is a scheduled period everyone
+    shares. This asserts the rule is still stated, because removing it looks
+    harmless and costs a nightly to rediscover.
+    """
+    guidance = _priority_guidance().lower()
+    assert "open enrollment" in guidance, (
+        "PRIORITY_GUIDANCE no longer says where an open-enrollment ticket sits. "
+        "Without it, medium and high are both defensible and the budget bucket "
+        "fails unpredictably."
+    )
+    assert "belongs to this employee" in guidance or "this employee" in guidance, (
+        "the open-enrollment rule rests on the deadline being the employee's own; "
+        "state that, or the distinction is just an exception list."
+    )

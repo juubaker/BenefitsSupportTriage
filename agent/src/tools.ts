@@ -91,6 +91,21 @@ const CATEGORY_BOUNDARIES = [
  * The test is now stated outright rather than left in the examples: is the
  * employee asking how the plan works, or about something happening to them?
  * Examples are chosen so each one can only sit in its own band.
+ *
+ * The second boundary, medium against high, needed the same treatment. Both
+ * bands could be read onto an open-enrollment ticket — medium's "nothing
+ * expires if they wait" and high's "a deadline is running... a new hire's
+ * enrollment window" — and nothing said which won. The nightly showed the
+ * cost: budget-03 ("before open enrollment, so I can pick the right plan")
+ * came back low, budget-05 ("during open enrollment... considering the PPO")
+ * came back high, both labelled medium. Opposite errors on one unstated rule,
+ * and which case failed moved run to run, which read as a flaky case rather
+ * than a missing distinction.
+ *
+ * Every high example is a deadline belonging to one employee: a QLE window, a
+ * new hire's window, a dependent aging off, job loss, a newborn. Open
+ * enrollment is a scheduled period everyone shares. That is the rule, now
+ * stated, and it resolves both cases in the same direction.
  */
 const PRIORITY_GUIDANCE = [
   "Decide priority by whose situation is in play, then by whether the clock is running.",
@@ -98,6 +113,7 @@ const PRIORITY_GUIDANCE = [
   "low: the question is about how the plan works in general, not about anything happening to this employee now. Nothing for them to decide and no deadline (a copay amount, an annual maximum, a match formula, a waiting period, whether a plan covers a category of care, when a window opens).",
   "medium: this employee's own circumstances are in play — they are weighing an option, or something has happened to them that the answer bears on — but nothing expires if they wait (choosing between two plans they are eligible for, what a claim they have already filed will pay, how a change they have made affects their paycheck).",
   "high: a deadline is running or coverage is at risk, so delay costs the employee an option — a qualifying life event and its 31-day window, a new hire's enrollment window, a dependent aging off, job loss, a newborn.",
+  "A deadline means one that belongs to this employee. Open enrollment is a scheduled window everyone shares, and being inside it does not by itself make a ticket high: an employee weighing plan options during open enrollment is medium.",
   "urgent: rare; active loss of coverage or a missed deadline that needs same-day intervention.",
 ].join(" ");
 
