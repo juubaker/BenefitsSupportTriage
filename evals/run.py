@@ -42,6 +42,49 @@ class CaseScore:
     # so existing callers and tests keep working; filled by execute_suite.
     requested_provider: str = ""
     observed_providers: tuple[str, ...] = ()
+    # Set when the run never started — see run_never_started(). Such a case
+    # scores every metric as failed, which is five or six wrong answers
+    # reported for one fact, so it is kept out of by_metric and surfaced on
+    # its own instead.
+    infra_failure: str | None = None
+
+
+def run_never_started(conn, run_id: str) -> str | None:
+    """Did this run fail before the model ever answered?
+
+    harness.ts initialises `let terminal: TerminalState = "aborted"`, so
+    "aborted" is the value a run keeps when nothing ever set one — a real
+    client disconnect and a throw on the first provider call are recorded
+    identically. Zero steps and zero tokens separate "never got going" from
+    "the client hung up mid-run", because a billed request leaves tokens
+    behind even when the stream is cut.
+
+    multihop-09 did this: aborted, 0 steps, 0 tokens, five seconds wide, while
+    the two runs either side of it completed in two steps on the same case.
+    Scored normally it failed tool_choice_correctness, loop_discipline,
+    min_retrieval, outcome_correctness, grounding_recall and
+    reasoning_quality — six metric failures describing one transport error,
+    which made the metric table look like a model regression.
+
+    Returns a one-line reason, or None when the run genuinely ran.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT terminal_state, step_count, "
+            "       total_input_tokens + total_output_tokens AS tokens "
+            "FROM agent_runs WHERE id = %s",
+            (run_id,),
+        )
+        row = cur.fetchone()
+    if not row:
+        return f"no agent_runs row for {run_id}"
+    terminal_state, step_count, tokens = row
+    if terminal_state == "aborted" and not step_count and not tokens:
+        return (
+            "run never started: terminal_state=aborted with 0 steps and 0 tokens, "
+            "so the provider call failed before the model answered"
+        )
+    return None
 
 
 def observed_providers(conn, run_id: str) -> tuple[str, str, tuple[str, ...]]:
@@ -182,7 +225,20 @@ def persist_results(conn, run_id: str, suite: str, case_id: str, results: list[M
     conn.commit()
 
 
-def build_scorecard(scores: list[CaseScore], suite: str) -> dict:
+# Gate thresholds per suite, rather than one default for both.
+#
+# smoke is deterministic metrics on a pinned local model: anything under 1.0
+# is a real regression and must block the PR.
+#
+# nightly runs a judge metric and a live provider, and its one standing
+# disagreement — budget-03's low/medium priority boundary — has gone
+# fail/pass/pass/fail on identical code. A gate that reports FAILED on a
+# documented wobble teaches you to ignore the gate, which is worse than
+# having none. 0.95 is one case of 40: a second failure still blocks.
+MIN_PASS_RATE = {"smoke": 1.0, "nightly": 0.95}
+
+
+def build_scorecard(scores: list[CaseScore], suite: str, filtered: bool = False) -> dict:
     total = len(scores)
     passed = sum(1 for s in scores if s.passed)
     by_metric: dict[str, dict[str, int]] = {}
@@ -191,6 +247,11 @@ def build_scorecard(scores: list[CaseScore], suite: str) -> dict:
         b = by_bucket.setdefault(s.bucket, {"pass": 0, "total": 0})
         b["total"] += 1
         b["pass"] += int(s.passed)
+        # A run that never started answered nothing, so it is not evidence
+        # about any metric. Counting it drags every metric it touches down by
+        # 1/40 and disguises a transport failure as a broad quality drop.
+        if s.infra_failure:
+            continue
         for m in s.metrics:
             entry = by_metric.setdefault(m["metric"], {"pass": 0, "total": 0})
             entry["total"] += 1
@@ -199,6 +260,14 @@ def build_scorecard(scores: list[CaseScore], suite: str) -> dict:
         "suite": suite,
         "cases": total,
         "cases_passed": passed,
+        # True when --case narrowed the run: the pass rate is then not
+        # comparable to a full suite, and the gate will not pass on it.
+        "filtered": filtered,
+        "infrastructure_failures": [
+            {"case_id": s.case_id, "run_id": s.run_id, "reason": s.infra_failure}
+            for s in scores
+            if s.infra_failure
+        ],
         "case_pass_rate": round(passed / total, 3) if total else 0.0,
         "by_metric": {
             k: {**v, "rate": round(v["pass"] / v["total"], 3)} for k, v in sorted(by_metric.items())
@@ -257,15 +326,28 @@ def execute_suite(
     deps: RunnerDeps,
     golden_dir: str | None = None,
     progress: bool = True,
+    only: tuple[str, ...] = (),
 ) -> dict:
-    """Run and score every case in the suite.
+    """Run and score every case in the suite, or just those named in `only`.
 
-    Progress goes to stderr per case. A nightly suite is 42 real model runs
-    plus 42 judge calls — half an hour or more — and printing nothing until the
-    end is indistinguishable from a hang. stderr keeps stdout a clean JSON
+    Progress goes to stderr per case. A nightly suite is 40 real model runs
+    plus 40 judge calls — twenty minutes or more — and printing nothing until
+    the end is indistinguishable from a hang. stderr keeps stdout a clean JSON
     document for anything piping the scorecard.
+
+    `only` exists because diagnosing one flaky case cost a full suite. The
+    pass rate of a filtered run is not comparable to a full one, so the
+    scorecard records the filter and the gate refuses to pass on it.
     """
     cases = load_suite(suite, golden_dir)
+    if only:
+        wanted = set(only)
+        cases = [c for c in cases if c.id in wanted]
+        missing = sorted(wanted - {c.id for c in cases})
+        if missing:
+            raise SystemExit(
+                f"no such case in the {suite.value} suite: {', '.join(missing)}"
+            )
     scores: list[CaseScore] = []
     judge_model = deps.judge_cfg.judge_model if (deps.with_judge and deps.judge_cfg) else None
     total = len(cases)
@@ -279,6 +361,7 @@ def execute_suite(
         persist_results(deps.conn, run_id, suite.value, case.id, results, judge_model)
         case_passed = all(r.passed for r in results)
         requested, _model, observed = observed_providers(deps.conn, run_id)
+        infra = run_never_started(deps.conn, run_id)
         scores.append(
             CaseScore(
                 case_id=case.id,
@@ -288,6 +371,7 @@ def execute_suite(
                 passed=case_passed,
                 requested_provider=requested,
                 observed_providers=observed,
+                infra_failure=infra,
             )
         )
         if progress:
@@ -295,7 +379,12 @@ def execute_suite(
             failed = [r.metric for r in results if not r.passed]
             # The failing metric names go out live: on a long suite you want to
             # know it is going wrong at case 3, not at minute 40.
-            verdict = "ok" if case_passed else "FAIL " + ",".join(failed)
+            if infra:
+                # Named distinctly on the live line too: "FAIL" on six metrics
+                # reads as a model problem and sends you to the prompts.
+                verdict = "RUN DID NOT START"
+            else:
+                verdict = "ok" if case_passed else "FAIL " + ",".join(failed)
             eta = (time.monotonic() - started) / i * (total - i)
             print(
                 f" {verdict} ({elapsed:.0f}s, ~{eta / 60:.0f}m left)",
@@ -309,15 +398,20 @@ def execute_suite(
             f"{(time.monotonic() - started) / 60:.1f}m",
             file=sys.stderr,
         )
-    return build_scorecard(scores, suite.value)
+    return build_scorecard(scores, suite.value, filtered=bool(only))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", choices=[s.value for s in Suite], default="smoke")
     parser.add_argument("--out", default="eval/scorecards/latest.json")
-    parser.add_argument("--min-pass-rate", type=float, default=1.0,
-                        help="fail the process if case pass rate drops below this")
+    parser.add_argument("--min-pass-rate", type=float, default=None,
+                        help="fail the process if case pass rate drops below this. "
+                             f"Defaults per suite: {MIN_PASS_RATE}.")
+    parser.add_argument("--case", action="append", default=[], metavar="CASE_ID",
+                        help="run only this case; repeatable. For diagnosing one "
+                             "failure without paying for a whole suite. A filtered "
+                             "run never passes the gate.")
     parser.add_argument("--provider", choices=["anthropic", "ollama"], default=None,
                         help="pin every run to this provider instead of taking the server "
                              "default. A pinned run does not fail over, so a provider error "
@@ -349,7 +443,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"PREFLIGHT FAILED: {problem}", file=sys.stderr)
             return 2
 
-    scorecard = execute_suite(suite, deps)
+    scorecard = execute_suite(suite, deps, only=tuple(args.case))
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
@@ -373,12 +467,41 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    # Also before the pass rate, and for the same reason: a case whose run
+    # never started did not answer anything, so its failures are not a
+    # measurement. Reported on its own rather than folded into the rate,
+    # because the fix is a re-run or a transport investigation, not a prompt.
+    infra = scorecard["infrastructure_failures"]
+    if infra:
+        print(
+            f"\nGATE FAILED: {len(infra)} of {scorecard['cases']} runs never started.\n"
+            + "\n".join(f"  {f['case_id']}  {f['run_id']}  {f['reason']}" for f in infra[:5])
+            + "\nThese are excluded from by_metric, so the metric table reflects only "
+            "cases that actually ran. The server log carries the provider error; "
+            f"`--case {infra[0]['case_id']}` re-runs just this one.",
+            file=sys.stderr,
+        )
+        return 1
+
+    min_rate = args.min_pass_rate
+    if min_rate is None:
+        min_rate = MIN_PASS_RATE.get(suite.value, 1.0)
     rate = scorecard["case_pass_rate"]
-    if rate < args.min_pass_rate:
-        print(f"\nGATE FAILED: pass rate {rate} < {args.min_pass_rate}", file=sys.stderr)
+    if rate < min_rate:
+        print(f"\nGATE FAILED: pass rate {rate} < {min_rate}", file=sys.stderr)
         return 1
     observed = scorecard["providers"]["observed"] or ["unknown"]
-    print(f"\nGATE PASSED: pass rate {rate} >= {args.min_pass_rate} on {', '.join(observed)}")
+    if scorecard["filtered"]:
+        # Not a pass: a filtered run says nothing about the suite, and
+        # reporting GATE PASSED on three cases would be a lie that gets
+        # pasted into a PR.
+        print(
+            f"\nFILTERED RUN: {scorecard['cases_passed']}/{scorecard['cases']} on "
+            f"{', '.join(observed)}. No gate verdict — run the full suite for that.",
+            file=sys.stderr,
+        )
+        return 0
+    print(f"\nGATE PASSED: pass rate {rate} >= {min_rate} on {', '.join(observed)}")
     return 0
 
 

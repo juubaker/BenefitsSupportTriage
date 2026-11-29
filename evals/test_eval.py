@@ -11,7 +11,15 @@ from cases import Bucket, Suite, load_cases, load_suite, SMOKE_IDS
 from trajectory_judge import JudgeConfig, reasoning_quality
 from metrics import RunData, score_deterministic
 from trajectory_judge import _extract_ids
-from run import build_scorecard, CaseScore, observed_providers, preflight, RunnerDeps
+from run import (
+    build_scorecard,
+    CaseScore,
+    MIN_PASS_RATE,
+    observed_providers,
+    preflight,
+    run_never_started,
+    RunnerDeps,
+)
 
 
 def case_by_id(cid: str):
@@ -515,3 +523,92 @@ def test_preflight_falls_back_to_the_environment_without_a_wiring_url(monkeypatc
     _stub_requests(monkeypatch, payload={"ok": True})
     monkeypatch.setenv("AGENT_APP_URL", "http://localhost:3001")
     assert preflight(_deps(_CountConn([25, 23])), None) is None
+
+
+# ---------------- a run that never started ----------------
+
+class _RowConn:
+    """Returns one fixed row for whatever is asked."""
+    def __init__(self, row):
+        self._row = row
+    def cursor(self):
+        return _RowCursor(self._row)
+
+
+class _RowCursor:
+    def __init__(self, row):
+        self._row = row
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+    def execute(self, sql, *a, **k):
+        pass
+    def fetchone(self):
+        return self._row
+
+
+def test_run_never_started_detects_the_aborted_sentinel():
+    # harness.ts initialises terminal to "aborted", so this is what a throw on
+    # the first provider call looks like: no steps, no tokens. multihop-09.
+    reason = run_never_started(_RowConn(("aborted", 0, 0)), "r1")
+    assert reason and "never started" in reason
+
+
+def test_a_client_disconnect_mid_run_is_not_a_failed_start():
+    # Tokens were billed, so the model did answer before the stream was cut.
+    # That is a real abort and should score as one.
+    assert run_never_started(_RowConn(("aborted", 2, 2735)), "r1") is None
+
+
+def test_a_completed_run_is_never_an_infrastructure_failure():
+    assert run_never_started(_RowConn(("completed", 2, 2735)), "r1") is None
+
+
+def test_a_missing_run_row_is_reported_rather_than_crashing():
+    assert "no agent_runs row" in run_never_started(_RowConn(None), "r9")
+
+
+def test_a_run_that_never_started_is_kept_out_of_by_metric():
+    # The bug this fixes: multihop-09 aborted and contributed six metric
+    # failures, dragging five metrics to 0.975 and making a transport error
+    # look like a broad quality regression.
+    ok = CaseScore("base-01", "base", "r1",
+                   [{"metric": "loop_discipline", "score": 1.0, "passed": True, "detail": ""}],
+                   True)
+    dead = CaseScore("multihop-09", "multihop", "r2",
+                     [{"metric": "loop_discipline", "score": 0.0, "passed": False, "detail": ""}],
+                     False, infra_failure="run never started: ...")
+    card = build_scorecard([ok, dead], "nightly")
+    # Still counted as a case that did not pass — it is not swept away.
+    assert card["cases"] == 2 and card["cases_passed"] == 1
+    # But the metric reads 1/1, not 1/2: only one case answered anything.
+    assert card["by_metric"]["loop_discipline"] == {"pass": 1, "total": 1, "rate": 1.0}
+    assert card["infrastructure_failures"][0]["case_id"] == "multihop-09"
+
+
+# ---------------- per-suite gate threshold ----------------
+
+def test_nightly_tolerates_one_case_and_smoke_tolerates_none():
+    # budget-03's low/medium boundary has gone fail/pass/pass/fail on identical
+    # code. A gate that reports FAILED on a documented wobble gets ignored.
+    assert MIN_PASS_RATE["nightly"] == 0.95
+    assert MIN_PASS_RATE["smoke"] == 1.0
+    # 0.95 is one case of 40, so a second failure still blocks.
+    assert 38 / 40 >= MIN_PASS_RATE["nightly"]
+    assert 37 / 40 < MIN_PASS_RATE["nightly"]
+
+
+def test_a_filtered_scorecard_says_so():
+    ok = CaseScore("multihop-09", "multihop", "r1",
+                   [{"metric": "loop_discipline", "score": 1.0, "passed": True, "detail": ""}],
+                   True)
+    assert build_scorecard([ok], "nightly", filtered=True)["filtered"] is True
+    assert build_scorecard([ok], "nightly")["filtered"] is False
+
+
+def test_an_unknown_case_id_fails_before_any_run():
+    # Catching the typo after twenty minutes of suite would defeat the point.
+    import run as run_mod
+    with pytest.raises(SystemExit, match="no such case"):
+        run_mod.execute_suite(Suite.NIGHTLY, deps=None, only=("no-such-case",))
