@@ -124,6 +124,48 @@ export async function* runLoop(
     } catch {
       result = undefined; // unparseable best-effort -> terminal without result
     }
+    // Persist it, exactly as a terminal tool call would.
+    //
+    // This path used to stream a validated result to the caller and write
+    // nothing: triage_results had no row, so a run that exhausted its budget
+    // answered the user and left no record — nothing in the UI's history, no
+    // audit row, nothing for get_eval_metrics to count. It surfaced as three
+    // red eval metrics reporting category=None, which looks like the agent
+    // answering badly under constraint when in fact its answer was simply
+    // never written down.
+    //
+    // Routed through registry.execute so the schema check and the service
+    // call are the same ones the normal path uses, rather than a second copy
+    // of saveTriage that can drift. Deliberately NOT recorded as a step: the
+    // model did not choose this tool, the harness did, and agent_steps is the
+    // record of what the model decided. A forced call written there would
+    // make tool_choice_correctness pass for a choice nobody made.
+    //
+    // Always triage_ticket, never escalate_to_human: triageResultSchema pins
+    // `escalated` to the literal false, so a finalized result cannot be an
+    // escalation by construction. (That is arguably a gap — a run that runs
+    // out of budget before it can judge whether a ticket is in scope has no
+    // way to say so — but it is a separate question from persisting what the
+    // path does produce, and inventing an escalation here would be worse.)
+    if (result) {
+      const persisted = await registry.execute(
+        "triage_ticket",
+        result,
+        { runId, step: currentStep, signal: opts.signal },
+      );
+      if (!persisted.ok) {
+        // The answer still goes to the caller — losing the stream because the
+        // write failed would be worse than an unrecorded run. Surfaced so it
+        // is visible rather than swallowed, which is the mistake that hid the
+        // provider failover for weeks.
+        yield {
+          type: "loop_guard",
+          step: currentStep,
+          tool: "triage_ticket",
+          action: "final_persist_failed",
+        };
+      }
+    }
     yield { type: "terminal", state: reason, result };
     return { state: reason, result, stepCount: currentStep, totals };
   };

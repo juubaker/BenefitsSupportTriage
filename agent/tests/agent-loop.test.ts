@@ -626,3 +626,111 @@ describe("provider failover visibility", () => {
     expect(logs.some((l) => l.includes("provider anthropic") && l.includes("529 overloaded"))).toBe(true);
   });
 });
+
+describe("a finalized run records its answer", () => {
+  it("persists through the terminal tool, so triage_results gets a row", async () => {
+    // The bug: finalize() streamed a validated result and wrote nothing.
+    // triage_results had no row for a budget_exhausted run, so the answer
+    // reached the caller and left no record — no history, no audit, nothing
+    // for get_eval_metrics. It surfaced as three red eval metrics reporting
+    // category=None, which reads as the agent answering badly under
+    // constraint when its answer was simply never written down.
+    const { terminal, calls } = await collect(
+      [
+        {
+          toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+          usage: { inputTokens: 1_400, outputTokens: 200 },
+        },
+        { text: JSON.stringify(FINAL) },
+      ],
+      { tokenBudget: { maxRunTokens: 2_000, reserveForFinal: 500 } },
+    );
+
+    expect(terminal).toMatchObject({ state: "budget_exhausted", result: FINAL });
+    // The finalized result went through the same tool the normal path uses,
+    // rather than a second copy of saveTriage that could drift from it.
+    expect(calls.map((c) => c.name)).toEqual(["search_policies", "triage_ticket"]);
+    expect(calls.at(-1)!.args).toMatchObject({ category: FINAL.category, citations: FINAL.citations });
+  });
+
+  it("does not write a step for the forced call, because the model did not choose it", async () => {
+    // agent_steps is the record of what the MODEL decided. A forced call
+    // written there would make tool_choice_correctness pass for a choice
+    // nobody made — the provenance problem this project keeps hitting.
+    const { store } = await collect(
+      [
+        {
+          toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+          usage: { inputTokens: 1_400, outputTokens: 200 },
+        },
+        { text: JSON.stringify(FINAL) },
+      ],
+      { tokenBudget: { maxRunTokens: 2_000, reserveForFinal: 500 } },
+    );
+
+    expect(store.steps).toHaveLength(1);
+    const recorded = store.steps.flatMap((s) => (s.toolCalls as { name: string }[]).map((c) => c.name));
+    expect(recorded).toEqual(["search_policies"]);
+  });
+
+  it("still returns the answer when the write is refused, and says the record is missing", async () => {
+    // Losing the stream over a failed write would be worse than an unrecorded
+    // run, so the caller keeps its answer — but the failure is surfaced
+    // rather than swallowed, which is how the provider failover stayed
+    // invisible for weeks.
+    //
+    // A bespoke registry because buildTestRegistry's triage_ticket always
+    // succeeds: the first version of this test asserted the guard against
+    // that stub and failed for the right reason.
+    const registry = new ToolRegistry();
+    registry.register({
+      name: "search_policies",
+      description: "search",
+      schema: z.object({ query: z.string().min(3), k: z.coerce.number().int().default(5) }),
+      handler: async () => ({
+        data: [{ chunkId: "chunk-qle-12", text: "QLE...", score: 0.91 }],
+        summary: "1 chunk, top 0.91",
+      }),
+    });
+    registry.register({
+      name: "triage_ticket",
+      description: "terminal",
+      schema: triageResultSchema,
+      terminal: true,
+      handler: async () => {
+        throw new Error("triage_results insert failed");
+      },
+    });
+
+    const provider = new FakeProvider([
+      {
+        toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+        usage: { inputTokens: 1_400, outputTokens: 200 },
+      },
+      { text: JSON.stringify(FINAL) },
+    ]);
+    const harness = new AgentHarness({
+      providers: { ollama: provider },
+      defaultProvider: "ollama",
+      registryFor: () => registry,
+      store: new MemoryRunStore(),
+      systemPrompt: "test system prompt",
+    });
+
+    const events: AgentEvent[] = [];
+    for await (const e of harness.run(TICKET, {
+      tokenBudget: { maxRunTokens: 2_000, reserveForFinal: 500 },
+    })) {
+      events.push(e);
+    }
+
+    // The answer still reaches the caller.
+    expect(events.find((e) => e.type === "terminal")).toMatchObject({
+      state: "budget_exhausted",
+      result: FINAL,
+    });
+    // And the missing record is visible.
+    const guards = events.filter((e) => e.type === "loop_guard") as { action: string }[];
+    expect(guards.map((g) => g.action)).toContain("final_persist_failed");
+  });
+});
