@@ -807,3 +807,64 @@ describe("why a finalized run had no answer", () => {
     expect(g!.detail).toContain("category");
   });
 });
+
+describe("the finalize call's own system prompt", () => {
+  async function finalRequest() {
+    const { registry } = buildTestRegistry();
+    const provider = new FakeProvider([
+      {
+        toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+        usage: { inputTokens: 1_400, outputTokens: 200 },
+      },
+      { text: JSON.stringify(FINAL) },
+    ]);
+    const harness = new AgentHarness({
+      providers: { ollama: provider },
+      defaultProvider: "ollama",
+      registryFor: () => registry,
+      store: new MemoryRunStore(),
+      systemPrompt: SYSTEM_PROMPT,
+    });
+    for await (const _ of harness.run(TICKET, {
+      tokenBudget: { maxRunTokens: 2_000, reserveForFinal: 500 },
+    })) {
+      // drain
+    }
+    return provider.requests.at(-1)!;
+  }
+
+  it("drops the instruction that made the model answer in prose", async () => {
+    // The failure this exists for: finalize() appended its JSON instruction to
+    // SYSTEM_PROMPT, which says "Before finishing, state in one short
+    // paragraph whether the evidence is sufficient. Then call triage_ticket."
+    // With no tools to call, the model wrote that paragraph and stopped —
+    // a live probe returned stopReason=end_turn and text beginning
+    // "**Evidence assessment:**". A later "No prose" does not revoke an
+    // earlier, more specific instruction.
+    const req = await finalRequest();
+    expect(req.system).not.toContain("state in one short paragraph");
+    expect(req.system).not.toContain("Never end with a prose answer");
+    // And the run's prompt is replaced, not extended.
+    expect(req.system).not.toContain("Gather evidence with search_policies");
+  });
+
+  it("carries the category and priority rubrics, which tools: [] otherwise strips", async () => {
+    // Those rubrics live in triageResultSchema's .describe() text, which the
+    // provider only ever sees as a tool definition. This call passes
+    // tools: [], so the one turn that must choose a category and priority
+    // unaided was the only one doing it with no rubric in front of it.
+    const req = await finalRequest();
+    expect(req.system).toContain("enrollment");
+    expect(req.system).toContain("pharmacy");
+    // A distinctive line from PRIORITY_GUIDANCE: if the rubric is reaching
+    // this call at all, the open-enrollment rule is in it.
+    expect(req.system).toContain("Open enrollment is a scheduled window");
+  });
+
+  it("still asks for JSON only, and still disables tools", async () => {
+    const req = await finalRequest();
+    expect(req.tools).toHaveLength(0);
+    expect(req.system).toContain("ONE JSON object");
+    expect(req.system).toContain("finalized");
+  });
+});

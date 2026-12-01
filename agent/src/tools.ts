@@ -166,6 +166,41 @@ export const triageResultSchema = z.object({
   escalated: notEscalated.default(false),
 });
 
+/**
+ * The system prompt for the tools-disabled final call, in place of
+ * SYSTEM_PROMPT rather than appended to it.
+ *
+ * Appending did not work, and the reason is a direct instruction conflict.
+ * SYSTEM_PROMPT says "Before finishing, state in one short paragraph whether
+ * the evidence is sufficient. Then call triage_ticket." A finalized run has
+ * no triage_ticket to call, so the model wrote the paragraph it was asked for
+ * and stopped: a live probe came back with stopReason=end_turn and text
+ * beginning "**Evidence assessment:** The corpus contains one relevant
+ * chunk...". Perfectly obedient, and unusable. Telling it "No prose" in a
+ * later sentence does not revoke an earlier, more specific instruction.
+ *
+ * It also fixes a second gap. The category and priority rubrics live in
+ * triageResultSchema's .describe() text, which the provider only sees as a
+ * tool definition — and this call passes tools: []. So the one call that has
+ * to choose a category and a priority unaided was the only one making that
+ * choice with no rubric in front of it. Built from the same constants as the
+ * schema, so there is one source for both.
+ */
+export const FINALIZE_SYSTEM_PROMPT = [
+  "You are a benefits support triage agent. The run is being finalized: no tools are available, and this is your only remaining turn.",
+  "",
+  "Respond with ONE JSON object and nothing else — no prose, no preamble, no markdown, no code fences. Do not explain your reasoning or assess the evidence. The object is the entire response.",
+  "",
+  "Shape:",
+  '{"category": "<one of: ' + TRIAGE_CATEGORIES.join(" | ") + '>", "priority": "<one of: ' + TRIAGE_PRIORITIES.join(" | ") + '>", "summary": "<one or two sentences>", "citations": ["<ids from earlier tool results>"], "escalated": false}',
+  "",
+  "category — " + TRIAGE_CATEGORIES.map((c) => `${c}: ${CATEGORY_GUIDANCE[c]}`).join(" ") + " " + CATEGORY_BOUNDARIES,
+  "",
+  "priority — " + PRIORITY_GUIDANCE,
+  "",
+  "Use ONLY evidence already gathered in the conversation above. citations may contain only ids that appeared in earlier tool results — never invent one. If no earlier tool result supports an answer, return an empty citations array rather than a fabricated id.",
+].join("\n");
+
 export function buildRegistry(services: TriageServices): ToolRegistry {
   const registry = new ToolRegistry();
 

@@ -1,6 +1,6 @@
 import { ContextBudgeter } from "./budgeter.js";
 import type { ToolRegistry } from "./registry.js";
-import { finalResultSchema } from "./tools.js";
+import { finalResultSchema, FINALIZE_SYSTEM_PROMPT } from "./tools.js";
 import {
   type AgentEvent,
   type ChatRequest,
@@ -90,12 +90,12 @@ export async function* runLoop(
   ): AsyncGenerator<AgentEvent, LoopOutcome> {
     // One last call, tools disabled, JSON-only best-effort answer (spec §4).
     const finalReq: ChatRequest = {
-      system:
-        systemPrompt +
-        "\n\nThe run is being finalized. Using ONLY evidence already gathered above, " +
-        "respond with a single JSON object matching the triage_ticket input schema " +
-        "(category, priority, summary, citations, escalated). Cite only chunk ids that " +
-        "appeared in earlier tool results — never fabricate citations. No prose, no code fences.",
+      // Replaces the run's system prompt rather than appending to it: see
+      // FINALIZE_SYSTEM_PROMPT. Appending left SYSTEM_PROMPT's "state in one
+      // short paragraph whether the evidence is sufficient, then call
+      // triage_ticket" in force, and with no tools to call the model wrote
+      // the paragraph and stopped.
+      system: FINALIZE_SYSTEM_PROMPT,
       messages,
       tools: [],
       temperature: 0,
