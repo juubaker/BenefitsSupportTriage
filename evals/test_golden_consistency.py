@@ -213,9 +213,14 @@ def test_the_guidance_states_both_halves_of_the_splitting_rule():
         "the splitting rule no longer says the test is whether the ticket asks "
         "for each area to be acted on"
     )
-    assert "ranks their questions" in text, (
+    assert "ranks their own questions" in text, (
         "nothing tells the model to defer to an employee who ranks their own "
         "questions; budget-02 is the case that needs it"
+    )
+    assert "CONSEQUENCE of the" in text, (
+        "the rule no longer distinguishes two independent asks from a question "
+        "about the consequence of another; multihop-07 and multihop-10 are the "
+        "cases that turn on it"
     )
 
 

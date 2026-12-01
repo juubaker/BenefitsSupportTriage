@@ -217,16 +217,25 @@ export const triageSubmissionSchema = z.preprocess(
       .max(MAX_TRIAGES_PER_TICKET)
       .describe(
         "One triage per benefits area the ticket asks you to ACT ON. Most tickets " +
-          "are one. File more than one when the ticket raises two questions that " +
-          "both need answering and that belong to different categories — prenatal " +
-          "coverage (medical) alongside how short-term disability applies " +
-          "(disability) is two; an enrollment deadline alongside 401k match " +
-          "eligibility is two. A qualifying life event and the enrollment it " +
-          "triggers is still one, because the second is how you answer the first. " +
-          "If the employee ranks their questions, or flags one as the urgent one, " +
-          "triage only that one: a long message listing four things with one marked " +
-          "time-sensitive is one triage, not four. Each entry carries its own " +
-          "citations, which must support that entry's own category.",
+          "are one.\n\n" +
+          "File two when the ticket asks two INDEPENDENT questions belonging to " +
+          "different categories — prenatal coverage (medical) alongside how " +
+          "short-term disability applies to the leave (disability); an enrollment " +
+          "deadline alongside 401k match eligibility (enrollment, retirement); " +
+          "adding a child to coverage alongside what parental leave applies " +
+          "(enrollment, disability).\n\n" +
+          "File one when the second question asks about a CONSEQUENCE of the " +
+          "first, because answering the first means answering it: whether you can " +
+          "hold two plans and how that affects your HSA limit is one (eligibility); " +
+          "how benefits reinstate after leave and what happens to the paused FSA " +
+          "contributions is one (plan_administration); a qualifying life event and " +
+          "the enrollment it triggers is one (enrollment). Cite the evidence for " +
+          "the consequence either way — it belongs in the one triage's citations.\n\n" +
+          "File one when the employee ranks their own questions or flags one as " +
+          "urgent: a long message listing four things with one marked " +
+          "time-sensitive is one triage, not four.\n\n" +
+          "Each entry carries its own citations, which must support that entry's " +
+          "own category.",
       ),
   }),
 );

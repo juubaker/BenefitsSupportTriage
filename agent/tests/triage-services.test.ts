@@ -427,9 +427,13 @@ describe("taxonomy guidance in the tool schema", () => {
 
     expect(text).toContain("One triage per benefits area the ticket asks you to ACT ON");
     expect(text).toContain("prenatal coverage");
-    // The other half of the rule, which budget-02 needed: four topics with one
-    // marked time-sensitive is one triage, and the model filed three.
-    expect(text).toContain("ranks their questions");
+    // Two independent asks are two; a question about the CONSEQUENCE of
+    // another is one. 07 and 10 were mislabelled as two until five runs each
+    // showed the model reading them the second way — correctly.
+    expect(text).toContain("two INDEPENDENT questions");
+    expect(text).toContain("CONSEQUENCE of the");
+    // And budget-02's half: four topics with one marked time-sensitive.
+    expect(text).toContain("ranks their own questions");
     expect(text).toContain("one triage, not four");
   });
 
