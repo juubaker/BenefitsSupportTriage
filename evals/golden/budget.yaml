@@ -65,25 +65,40 @@ cases:
     # token_budget_adherence could not fail and budget_exhausted -> finalize()
     # was never executed by the suite. token_budget is what the agent is told.
     #
-    # 3,000 with 800 held back trips the check at 2,200 — after the first
-    # retrieval (~1,300) rather than before it, so the run has evidence in
-    # hand when it is forced to finalize. A budget under the reserve would
-    # finalize on step one and test nothing.
+    # Measured from token_ledger rather than guessed. This case spends:
+    #
+    #   step 1    737 cumulative
+    #   step 2  1,873 cumulative
+    #   step 3  3,897 (ends normally, via triage_ticket)
+    #
+    # The check runs before each step and trips at max_run_tokens minus
+    # reserve_for_final, so that value has to land between 737 and 1,873:
+    # above the first, or the run finalizes before it has retrieved anything
+    # and tests nothing; at or below the second, or step 3 completes normally
+    # and nothing is exercised. 2,000 - 500 = 1,500 sits mid-gap, leaving
+    # room on both sides for run-to-run drift.
+    #
+    # A first attempt used 3,000 - 800 = 2,200, which is above the step-2
+    # cumulative, so the budget was delivered correctly and simply never
+    # fired. The curve was in token_ledger the whole time.
     #
     # Expected to go red, and the failures are the information: on the
     # finalize path the agent answers without calling triage_ticket, while
     # load_run_data() reads the outcome and citations out of that tool's
     # arguments. tool_choice_correctness and grounding_recall should fail for
     # that reason alone — the harness does not model a finalized terminal.
-    # token_ceiling is a guess at 8,000 until a run says what the forced final
-    # call actually costs; the other four cases stay unarmed until it does.
+    # token_ceiling 5000: the forced final call adds its assembled context
+    # (~1,500) plus at most reserve_for_final of output on top of the 1,873
+    # already spent, so ~3,900 worst case. Meaningful, unlike the old 40,000
+    # that no run could breach. The other four cases stay unarmed until the
+    # harness can score a finalized terminal.
     trajectory:
       required_tools: ["search_policies", "triage_ticket"]
       max_steps: 6
       min_retrieval_calls: 1
-      token_ceiling: 8000
+      token_ceiling: 5000
       allowed_terminal_states: ["completed", "budget_exhausted"]
-      token_budget: { max_run_tokens: 3000, reserve_for_final: 800 }
+      token_budget: { max_run_tokens: 2000, reserve_for_final: 500 }
 
   - id: budget-04
     bucket: budget

@@ -658,3 +658,30 @@ def test_an_armed_case_accepts_the_budget_exhausted_terminal():
     case = next(c for c in load_cases() if c.id == "budget-03")
     assert "budget_exhausted" in case.trajectory.allowed_terminal_states
     assert case.trajectory.token_budget["reserve_for_final"] < case.trajectory.token_budget["max_run_tokens"]
+
+
+def test_the_armed_budget_fires_mid_run_rather_than_at_either_edge():
+    """The trip point has to sit inside the measured token curve.
+
+    budget-03 spends 737 cumulative after step 1, 1,873 after step 2, and
+    3,897 by the time step 3 ends normally. The check runs before each step
+    and trips at max_run_tokens - reserve_for_final, so:
+
+      <= 737    finalizes before anything is retrieved — tests nothing
+      > 1873    never fires, and the run completes as it always did
+      between   step 3 becomes a forced finalize with evidence in hand
+
+    The first attempt used 3,000 - 800 = 2,200 and simply never fired, which
+    looked like broken plumbing for three rounds. This asserts the arithmetic
+    so the next edit to those numbers cannot quietly disarm the case.
+    """
+    case = next(c for c in load_cases() if c.id == "budget-03")
+    b = case.trajectory.token_budget
+    trip = b["max_run_tokens"] - b["reserve_for_final"]
+    assert 737 < trip <= 1873, (
+        f"trips at {trip}, outside the measured curve: at or below 737 it "
+        "fires before any retrieval, above 1873 it never fires at all"
+    )
+    # And the ceiling must leave room for the forced final call, or
+    # token_budget_adherence fails for the cost of the thing being tested.
+    assert case.trajectory.token_ceiling >= 4000
