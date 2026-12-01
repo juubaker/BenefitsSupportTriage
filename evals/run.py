@@ -512,6 +512,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    observed = scorecard["providers"]["observed"] or ["unknown"]
+
+    # Before the pass rate, not after it. This check sat below the rate
+    # comparison, so a filtered run that failed printed
+    # "GATE FAILED: pass rate 0.0 < 0.95" — a suite verdict pronounced on one
+    # case. It only suppressed the verdict when the filtered run happened to
+    # pass, which is the worst of both: silent about a narrow pass, loud and
+    # wrong about a narrow failure. A filtered run gives no verdict either
+    # way, because it says nothing about the suite.
+    if scorecard["filtered"]:
+        print(
+            f"\nFILTERED RUN: {scorecard['cases_passed']}/{scorecard['cases']} on "
+            f"{', '.join(observed)}. No gate verdict — run the full suite for that.",
+            file=sys.stderr,
+        )
+        return 0
+
     min_rate = args.min_pass_rate
     if min_rate is None:
         min_rate = MIN_PASS_RATE.get(suite.value, 1.0)
@@ -519,17 +536,6 @@ def main(argv: list[str] | None = None) -> int:
     if rate < min_rate:
         print(f"\nGATE FAILED: pass rate {rate} < {min_rate}", file=sys.stderr)
         return 1
-    observed = scorecard["providers"]["observed"] or ["unknown"]
-    if scorecard["filtered"]:
-        # Not a pass: a filtered run says nothing about the suite, and
-        # reporting GATE PASSED on three cases would be a lie that gets
-        # pasted into a PR.
-        print(
-            f"\nFILTERED RUN: {scorecard['cases_passed']}/{scorecard['cases']} on "
-            f"{', '.join(observed)}. No gate verdict — run the full suite for that.",
-            file=sys.stderr,
-        )
-        return 0
     print(f"\nGATE PASSED: pass rate {rate} >= {min_rate} on {', '.join(observed)}")
     return 0
 

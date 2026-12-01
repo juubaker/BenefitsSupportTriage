@@ -62,6 +62,35 @@ def load_run_data(conn, run_id: str) -> RunData:
         for r in _as_list(results_summary):
             observed_ids.update(_extract_ids(r.get("summary", "")))
 
+    # A finalized run submits no tool call, so everything above found nothing.
+    #
+    # When the agent runs out of budget it answers through finalize(), which
+    # produces a validated result and persists it — but deliberately writes no
+    # step, because agent_steps records what the MODEL chose and that call is
+    # the harness's. Reading the outcome only out of triage_ticket's arguments
+    # therefore reported category=None for a run that had answered perfectly
+    # well, and three metrics failed describing one absence.
+    #
+    # triage_results is the system of record for both paths: the normal path
+    # writes it through triage_ticket's handler, the finalized path through the
+    # same handler called directly. Falling back to it here is both narrower
+    # and more honest than parsing tool arguments.
+    if submitted_category is None and not submitted_citations and not escalated:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT category, priority, citations, escalated "
+                "FROM triage_results WHERE run_id = %s "
+                "ORDER BY id DESC LIMIT 1",
+                (run_id,),
+            )
+            final_row = cur.fetchone()
+        if final_row is not None:
+            category, priority, citations, was_escalated = final_row
+            submitted_category = category or submitted_category
+            submitted_priority = priority or submitted_priority
+            submitted_citations.extend(_as_str_list(citations))
+            escalated = escalated or bool(was_escalated)
+
     return RunData(
         terminal_state=terminal_state,
         step_count=step_count,
@@ -73,6 +102,18 @@ def load_run_data(conn, run_id: str) -> RunData:
         submitted_category=submitted_category,
         submitted_priority=submitted_priority,
     )
+
+
+def _as_str_list(v) -> list[str]:
+    """citations as stored in triage_results — jsonb, so a list or its text."""
+    if v is None:
+        return []
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except json.JSONDecodeError:
+            return []
+    return [str(x) for x in v] if isinstance(v, list) else []
 
 
 def _as_list(v) -> list[dict]:

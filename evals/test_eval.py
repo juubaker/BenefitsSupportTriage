@@ -10,7 +10,7 @@ import pytest
 from cases import Bucket, Suite, load_cases, load_suite, SMOKE_IDS
 from trajectory_judge import JudgeConfig, reasoning_quality
 from metrics import RunData, score_deterministic
-from trajectory_judge import _extract_ids
+from trajectory_judge import _extract_ids, load_run_data
 from run import (
     build_scorecard,
     CaseScore,
@@ -685,3 +685,113 @@ def test_the_armed_budget_fires_mid_run_rather_than_at_either_edge():
     # And the ceiling must leave room for the forced final call, or
     # token_budget_adherence fails for the cost of the thing being tested.
     assert case.trajectory.token_ceiling >= 4000
+
+
+# ---------------- a finalized run's outcome comes from triage_results ----------------
+
+class _FinalizedConn:
+    """agent_runs + one search step + a persisted triage_results row."""
+
+    def __init__(self, final_row, steps=None):
+        self._final = final_row
+        self._steps = steps if steps is not None else [
+            (1, [{"name": "search_policies", "args": {"query": "pharmacy tiers"}}],
+             [{"summary": 'search_policies("pharmacy tiers") -> 1 chunks [chunk-rx-03], top score 0.71'}]),
+        ]
+
+    def cursor(self):
+        return _FinalizedCursor(self)
+
+
+class _FinalizedCursor:
+    def __init__(self, conn):
+        self._conn = conn
+        self._mode = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, *a, **k):
+        if "FROM agent_runs" in sql:
+            self._mode = "run"
+        elif "FROM agent_steps" in sql:
+            self._mode = "steps"
+        elif "FROM triage_results" in sql:
+            self._mode = "final"
+
+    def fetchone(self):
+        if self._mode == "run":
+            return ("budget_exhausted", 2, 1500, 527)
+        if self._mode == "final":
+            return self._conn._final
+        return None
+
+    def fetchall(self):
+        return self._conn._steps if self._mode == "steps" else []
+
+
+def test_a_finalized_run_reports_the_answer_it_persisted():
+    # The failure this exists for: a budget_exhausted run answers through
+    # finalize(), which writes no step on purpose — agent_steps records what
+    # the MODEL chose. Reading the outcome only from triage_ticket's arguments
+    # reported category=None for a run that had answered well, and
+    # outcome_correctness, grounding_recall and tool_choice_correctness all
+    # failed describing one absence.
+    run = load_run_data(
+        _FinalizedConn(("pharmacy", "low", ["chunk-rx-03"], False)),
+        "r1",
+    )
+    assert run.terminal_state == "budget_exhausted"
+    assert run.submitted_category == "pharmacy"
+    assert run.submitted_priority == "low"
+    assert run.submitted_citations == ["chunk-rx-03"]
+    assert not run.escalated
+    # The retrieved id still comes from the step summary, so retrieval_grounding
+    # can still tell a cited id from an invented one.
+    assert "chunk-rx-03" in run.observed_ids
+
+
+def test_a_finalized_escalation_is_read_as_escalated():
+    run = load_run_data(
+        _FinalizedConn((None, None, [], True)),
+        "r1",
+    )
+    assert run.escalated is True
+
+
+def test_a_tool_call_outcome_still_wins_over_the_persisted_row():
+    # The normal path must not change behaviour: triage_ticket's arguments are
+    # what the model actually submitted, and the fallback only applies when
+    # there was no such call at all.
+    steps = [
+        (1, [{"name": "search_policies", "args": {}}],
+         [{"summary": "search_policies -> 1 chunks [chunk-rx-03], top score 0.71"}]),
+        (2, [{"name": "triage_ticket",
+              "args": {"category": "pharmacy", "priority": "medium",
+                       "citations": ["chunk-rx-03"], "escalated": False}}],
+         [{"summary": "saved"}]),
+    ]
+    run = load_run_data(_FinalizedConn(("dental", "urgent", ["chunk-wrong"], False), steps), "r1")
+    assert run.submitted_category == "pharmacy"
+    assert run.submitted_priority == "medium"
+    assert run.submitted_citations == ["chunk-rx-03"]
+
+
+def test_no_persisted_row_leaves_the_outcome_unknown():
+    # A run that produced nothing at all must still read as nothing, rather
+    # than inventing an outcome.
+    run = load_run_data(_FinalizedConn(None), "r1")
+    assert run.submitted_category is None
+    assert run.submitted_citations == []
+
+
+def test_the_armed_budget_case_does_not_require_a_tool_the_model_cannot_call():
+    # finalize() reaches triage_ticket through the harness, without writing a
+    # step, so requiring it would fail tool_choice_correctness for a choice
+    # the model was never offered.
+    case = next(c for c in load_cases() if c.id == "budget-03")
+    assert "triage_ticket" not in case.trajectory.required_tools
+    assert "search_policies" in case.trajectory.required_tools

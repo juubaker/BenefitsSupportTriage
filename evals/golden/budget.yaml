@@ -93,7 +93,14 @@ cases:
     # that no run could breach. The other four cases stay unarmed until the
     # harness can score a finalized terminal.
     trajectory:
-      required_tools: ["search_policies", "triage_ticket"]
+      # No triage_ticket here, unlike every other case. A run that exhausts
+      # its budget answers through finalize(), and the harness persists that
+      # result by calling triage_ticket directly — deliberately without
+      # writing a step, because agent_steps records what the MODEL chose.
+      # So the model cannot reach that tool on this path, and requiring it
+      # would fail tool_choice_correctness for a choice it was never offered.
+      # The outcome is still checked: it is read from triage_results.
+      required_tools: ["search_policies"]
       max_steps: 6
       min_retrieval_calls: 1
       token_ceiling: 5000
