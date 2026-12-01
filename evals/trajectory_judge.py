@@ -88,13 +88,21 @@ def load_run_data(conn, run_id: str) -> RunData:
     # and more honest than parsing tool arguments.
     if submitted_category is None and not submitted_citations and not escalated:
         with conn.cursor() as cur:
-            # Every row, ascending: a finalized run that spanned two
-            # benefits areas wrote one per area, in the order it filed them,
-            # and taking only the newest would silently drop the first.
+            # Every row, oldest first: a finalized run that spanned two
+            # benefits areas wrote one per area, and taking only the newest
+            # would silently drop the first.
+            #
+            # By created_at, not by id. triage_results.id is a random uuid, so
+            # ordering by it is lexical and therefore arbitrary — a live
+            # multi-area run returned its disability row before its medical
+            # one purely because "2b..." sorts before "ab...", while the
+            # comment here claimed filing order. id is kept only as a
+            # tiebreaker, so the order is at least stable if two inserts share
+            # a timestamp.
             cur.execute(
                 "SELECT category, priority, citations, escalated "
                 "FROM triage_results WHERE run_id = %s "
-                "ORDER BY id ASC",
+                "ORDER BY created_at ASC, id ASC",
                 (run_id,),
             )
             final_rows = cur.fetchall()

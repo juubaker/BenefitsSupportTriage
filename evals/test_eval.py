@@ -721,6 +721,11 @@ class _FinalizedCursor:
             self._mode = "steps"
         elif "FROM triage_results" in sql:
             self._mode = "final"
+            # triage_results.id is a random uuid, so ordering by it is lexical
+            # and arbitrary. A live multi-area run returned its disability row
+            # first purely because "2b..." sorts before "ab...". Recorded here
+            # so the ordering cannot quietly regress to id.
+            self.final_sql = sql
 
     def fetchone(self):
         if self._mode == "run":
@@ -954,3 +959,22 @@ def test_over_splitting_a_single_area_ticket_fails():
         submitted_categories=[expected, "disability"],
     )
     assert not outcome_correctness(case, run).passed
+
+
+def test_the_persisted_rows_are_read_in_filing_order_not_uuid_order():
+    # triage_results.id is uuid().defaultRandom(), so ORDER BY id is lexical.
+    # A live multi-area run came back disability-then-medical for that reason
+    # alone, while the code claimed to read filing order.
+    conn = _FinalizedConn([
+        ("medical", "medium", ["chunk-maternity-02"], False),
+        ("disability", "medium", ["chunk-std-04"], False),
+    ], steps=[(1, [{"name": "search_policies", "args": {}}],
+               [{"summary": "search_policies -> 2 chunks [chunk-maternity-02, chunk-std-04], top 0.81"}])])
+    run = load_run_data(conn, "r1")
+
+    assert run.submitted_categories == ["medical", "disability"]
+    assert run.submitted_category == "medical"
+
+    cur = conn.cursor()
+    cur.execute("SELECT category FROM triage_results WHERE run_id = %s ORDER BY created_at ASC, id ASC", ("r1",))
+    assert "created_at" in cur.final_sql
