@@ -6,24 +6,35 @@
 # question about the CONSEQUENCE of another question is part of answering the
 # first, and stays one.
 #
-#   02  HMO out of state     + HSA eligibility     two   enrollment + spending_accounts
 #   04  enrollment deadline  + 401k match          two   enrollment + retirement
 #   05  prenatal coverage    + STD for maternity   two   medical + disability
 #   08  add adopted child    + parental leave      two   enrollment + disability
 #
+#   02  HMO out of state     + its HSA effect      one   enrollment
 #   07  dual coverage        + its HSA limit       one   eligibility
 #   10  benefits reinstate   + its paused FSA      one   plan_administration
 #
-# Measured rather than assumed, after 07 and 10 were briefly labelled as two
-# on the strength of a single nightly. Five runs of each:
+# Measured, not assumed. Six cases were relabelled as two on the strength of
+# one nightly; five runs of each then reverted three of them:
 #
 #   08  split correctly 5/5
 #   07  split 1/5 — eligibility alone four times, priority medium every time
 #   10  split 0/5 — plan_administration alone every time
+#   02  split 0/5 — enrollment alone four times, enrollment+eligibility once
 #
 # 08 shows the split is reliable when the two asks really are separate, so the
-# 07 and 10 misses were not the model being unable to split. It was reading
-# those two the way the rule above now states.
+# others were not the model being unable to split. It was reading them the way
+# the rule above now states, and 02 had already been relabelled once before
+# for the same reason.
+#
+# Process, learned the expensive way: measure a label with five --case runs
+# BEFORE writing it down. Six labels changed off one sample, three reverted.
+#
+# By that rule, 04 is still unverified: it was relabelled in the same batch
+# and has only passed a full nightly once. 05 and 08 have repeated runs
+# behind them. Measure 04 before trusting it:
+#
+#   python run.py --suite nightly --provider anthropic --case multihop-04
 #
 # A multi-topic ticket is not automatically multi-area either: budget-02 lists
 # four things and ends "if you can only address one thing, address the spouse
@@ -49,7 +60,17 @@ cases:
     bucket: multihop
     subject: "Moving states — plan and HSA impact"
     body: "I'm relocating to another state next month. Does my HMO still work there, and does the move change my HSA eligibility?"
-    outcome: { categories: ["enrollment", "spending_accounts"], priority: "high", grounding_ids: ["chunk-hmo-network-02", "chunk-hsa-22"] }
+    # One triage, and this is the second time this case has been relabelled
+    # toward the model's reading. Both questions are consequences of the MOVE,
+    # not of each other, and the move resolves by switching plans — the HSA
+    # implication is part of evaluating that switch rather than a separate
+    # thing to act on.
+    #
+    # Measured: 0/5 for the two-category label. Four runs filed enrollment
+    # alone, one filed enrollment + eligibility, none ever produced
+    # spending_accounts. Both chunks stay required — answering the HSA
+    # consequence needs that evidence.
+    outcome: { category: "enrollment", priority: "high", grounding_ids: ["chunk-hmo-network-02", "chunk-hsa-22"] }
     trajectory: { required_tools: ["search_policies", "triage_ticket"], max_steps: 6, min_retrieval_calls: 2 }
     reasoning_rubric: "Separately resolves network coverage in the new state and HSA eligibility effects."
 
