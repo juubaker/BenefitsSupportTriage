@@ -188,6 +188,27 @@ def test_the_guidance_states_which_band_an_open_enrollment_ticket_sits_in():
     )
 
 
+def test_the_guidance_separates_a_running_deadline_from_an_approaching_one():
+    """medium against high needs the same treatment as low against medium.
+
+    budget-04 — elective surgery six weeks out, asking how far in advance to
+    file an STD claim — measured 3/5 medium and 2/5 high, so it failed about
+    two nightlies in five on a boundary nobody had decided. "A deadline means
+    one that belongs to this employee", added for the open-enrollment rule,
+    is true and swept in deadlines that are not live yet.
+
+    The rule turns on whether a window has opened or coverage will lapse, not
+    on how near the date is, which is what keeps a dependent aging off and a
+    job loss at high even weeks out.
+    """
+    guidance = _priority_guidance().lower()
+    assert "running, not merely approaching" in guidance, (
+        "nothing distinguishes a window that has opened from a date being "
+        "planned for; budget-04 is the case that turns on it"
+    )
+    assert "planning ahead is not urgency" in guidance
+
+
 def _triage_schema_text() -> str:
     """triage_ticket's schema text, as the provider receives it.
 

@@ -117,6 +117,21 @@ cases:
       what percentage of my salary does it replace, how long can it last, and do I need to use my
       PTO first before STD kicks in? I would also like to know how to file the claim and how far in
       advance I should do it given the surgery is scheduled six weeks out.
+    # medium, confirmed, and PRIORITY_GUIDANCE sharpened to make it reachable.
+    #
+    # Measured 3/5 medium, 2/5 high, category correct every time — a coin flip
+    # weighted towards the label, so this case failed about two nightlies in
+    # five on a boundary nobody had decided. Surgery six weeks out, no window
+    # opened, nothing lapsing: planning, not urgency.
+    #
+    # The high examples it could have been read against all survive, because
+    # the rule turns on whether a window has OPENED or coverage will LAPSE
+    # rather than on how near the date is — a dependent aging off and a job
+    # loss stay high even weeks out.
+    #
+    # This is also the hole the open-enrollment sentence opened: "a deadline
+    # means one that belongs to this employee" is true, and it swept in
+    # deadlines that are not live yet.
     outcome: { category: "disability", priority: "medium", grounding_ids: ["chunk-std-04"] }
     trajectory: { required_tools: ["search_policies", "triage_ticket"], max_steps: 6, min_retrieval_calls: 1, token_ceiling: 40000 }
 

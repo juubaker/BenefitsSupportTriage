@@ -114,6 +114,7 @@ const PRIORITY_GUIDANCE = [
   "medium: this employee's own circumstances are in play — they are weighing an option, or something has happened to them that the answer bears on — but nothing expires if they wait (choosing between two plans they are eligible for, what a claim they have already filed will pay, how a change they have made affects their paycheck).",
   "high: a deadline is running or coverage is at risk, so delay costs the employee an option — a qualifying life event and its 31-day window, a new hire's enrollment window, a dependent aging off, job loss, a newborn.",
   "A deadline means one that belongs to this employee. Open enrollment is a scheduled window everyone shares, and being inside it does not by itself make a ticket high: an employee weighing plan options during open enrollment is medium.",
+  "It also means one that is RUNNING, not merely approaching. A window that has already opened, or coverage that will lapse, is high — that is why a dependent aging off and a job loss are high even when the date is weeks out. A date the employee is planning towards, where no window has opened, nothing lapses, and answering next week costs them nothing, is medium: an elective procedure six weeks away, or a contribution change they are considering. Planning ahead is not urgency.",
   "urgent: rare; active loss of coverage or a missed deadline that needs same-day intervention.",
 ].join(" ");
 
