@@ -795,3 +795,66 @@ def test_the_armed_budget_case_does_not_require_a_tool_the_model_cannot_call():
     case = next(c for c in load_cases() if c.id == "budget-03")
     assert "triage_ticket" not in case.trajectory.required_tools
     assert "search_policies" in case.trajectory.required_tools
+
+
+# ---------------- what the judge is shown about a finalized run ----------------
+
+def test_the_judge_is_shown_the_answer_a_finalized_run_persisted():
+    # Exactly the oos-01 bug one layer up: the agent answered, and the judge
+    # was never told. budget-03 failed reasoning_quality for "they plan to
+    # search ... but do not provide any actual evidence" while
+    # outcome_correctness passed on the very answer the judge was not given.
+    from trajectory_io import load_scratch_and_final
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    class _Cur:
+        mode = None
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def execute(self, sql, *a, **k):
+            self.mode = "steps" if "agent_steps" in sql else "final"
+        def fetchall(self):
+            return [("I will search for pharmacy tier policy.", [{"name": "search_policies", "args": {}}])]
+        def fetchone(self):
+            return ("budget_exhausted", "pharmacy", "medium", "Tiers and PA question.",
+                    ["chunk-rx-03"], False)
+
+    scratch, final = load_scratch_and_final(_Conn(), "r1")
+    assert "search for pharmacy tier" in scratch
+    assert final["category"] == "pharmacy"
+    assert final["priority"] == "medium"
+    assert final["citations"] == ["chunk-rx-03"]
+    assert final["forced_by"] == "budget_exhausted"
+
+
+def test_the_judge_is_told_the_run_was_cut_short():
+    # Without this the judge reads a scratchpad that stops mid-investigation
+    # as the agent failing to reason, and marks down a correct decision for
+    # narration it had no turn in which to write.
+    from trajectory_io import describe_final
+
+    line = describe_final({
+        "tool": "triage_ticket", "category": "pharmacy", "priority": "medium",
+        "summary": "s", "citations": ["chunk-rx-03"], "forced_by": "budget_exhausted",
+    })
+    assert line.startswith("NOTE: this run was cut short (budget_exhausted)")
+    assert "judge whether the decision follows from the evidence" in line
+    assert "category='pharmacy'" in line
+
+
+def test_an_ordinary_run_gets_no_such_note():
+    # The note must not leak onto runs that had every chance to reason, or it
+    # excuses weak reasoning across the whole suite.
+    from trajectory_io import describe_final
+
+    line = describe_final({
+        "tool": "triage_ticket", "category": "pharmacy", "priority": "medium",
+        "summary": "s", "citations": ["chunk-rx-03"],
+    })
+    assert "cut short" not in line
+    assert line.startswith("The agent ANSWERED")
