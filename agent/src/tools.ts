@@ -216,13 +216,17 @@ export const triageSubmissionSchema = z.preprocess(
       .min(1)
       .max(MAX_TRIAGES_PER_TICKET)
       .describe(
-        "One triage per distinct benefits area this ticket covers. Most tickets " +
-          "are one. File more than one only when the ticket genuinely asks about " +
-          "separate areas that belong to different categories — prenatal coverage " +
-          "(medical) alongside how short-term disability applies (disability) is " +
-          "two, while a qualifying life event and the enrollment it triggers is " +
-          "one. Each entry carries its own citations, which must support that " +
-          "entry's own category.",
+        "One triage per benefits area the ticket asks you to ACT ON. Most tickets " +
+          "are one. File more than one when the ticket raises two questions that " +
+          "both need answering and that belong to different categories — prenatal " +
+          "coverage (medical) alongside how short-term disability applies " +
+          "(disability) is two; an enrollment deadline alongside 401k match " +
+          "eligibility is two. A qualifying life event and the enrollment it " +
+          "triggers is still one, because the second is how you answer the first. " +
+          "If the employee ranks their questions, or flags one as the urgent one, " +
+          "triage only that one: a long message listing four things with one marked " +
+          "time-sensitive is one triage, not four. Each entry carries its own " +
+          "citations, which must support that entry's own category.",
       ),
   }),
 );

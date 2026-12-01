@@ -425,8 +425,12 @@ describe("taxonomy guidance in the tool schema", () => {
     // this, a single-area ticket could plausibly come back as two entries.
     const text = schemaText();
 
-    expect(text).toContain("One triage per distinct benefits area");
+    expect(text).toContain("One triage per benefits area the ticket asks you to ACT ON");
     expect(text).toContain("prenatal coverage");
+    // The other half of the rule, which budget-02 needed: four topics with one
+    // marked time-sensitive is one triage, and the model filed three.
+    expect(text).toContain("ranks their questions");
+    expect(text).toContain("one triage, not four");
   });
 
   it("keeps the guidance and the enum in step", () => {

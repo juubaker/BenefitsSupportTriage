@@ -186,3 +186,51 @@ def test_the_guidance_states_which_band_an_open_enrollment_ticket_sits_in():
         "the open-enrollment rule rests on the deadline being the employee's own; "
         "state that, or the distinction is just an exception list."
     )
+
+
+def _triage_schema_text() -> str:
+    """triage_ticket's schema text, as the provider receives it.
+
+    Parsed out of tools.ts rather than imported, in keeping with the other
+    checks in this file: the eval suite has no TypeScript runtime.
+    """
+    return TOOLS_TS.read_text()
+
+
+def test_the_guidance_states_both_halves_of_the_splitting_rule():
+    """Two questions both needing answers is two triages; a ranked list is one.
+
+    The schema allowing several triages is only half a rule. Given the option
+    with nothing to bound it, a nightly over-split six cases: five multihop
+    tickets whose labels turned out to be the thing behind, and budget-02,
+    which lists four topics and ends "if you can only address one thing,
+    address the spouse coverage question because it is time-sensitive." The
+    model filed three for it. The axis is whether the ticket asks for both to
+    be acted on, not how many areas it mentions.
+    """
+    text = _triage_schema_text()
+    assert "asks you to ACT ON" in text, (
+        "the splitting rule no longer says the test is whether the ticket asks "
+        "for each area to be acted on"
+    )
+    assert "ranks their questions" in text, (
+        "nothing tells the model to defer to an employee who ranks their own "
+        "questions; budget-02 is the case that needs it"
+    )
+
+
+def test_multi_area_cases_declare_every_category_they_expect():
+    """A case using `categories` must list at least two, and not also set `category`.
+
+    Mixing the two would let a case quietly expect one thing and assert
+    another, since outcome_correctness reads `categories` when it is present.
+    """
+    for case in load_cases():
+        cats = case.outcome.categories
+        if not cats:
+            continue
+        assert len(cats) >= 2, f"{case.id}: `categories` with one entry — use `category`"
+        assert case.outcome.category is None, (
+            f"{case.id}: sets both `category` and `categories`; outcome_correctness "
+            "reads `categories`, so the other is silently ignored"
+        )
