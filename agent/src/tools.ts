@@ -151,6 +151,10 @@ const notEscalated = z.preprocess(
   z.literal(false),
 );
 
+/**
+ * One triage record. A ticket that spans two benefits areas files one of
+ * these per area — see triageSubmissionSchema.
+ */
 export const triageResultSchema = z.object({
   category: z
     .enum(TRIAGE_CATEGORIES)
@@ -165,6 +169,63 @@ export const triageResultSchema = z.object({
   citations: citationList.default([]),
   escalated: notEscalated.default(false),
 });
+
+export const MAX_TRIAGES_PER_TICKET = 3;
+
+/**
+ * What triage_ticket accepts: one triage, or several when a ticket genuinely
+ * spans more than one benefits area.
+ *
+ * The forcing case was multihop-05 — "I'm pregnant. What prenatal coverage do
+ * I have and how does short-term disability apply to maternity leave?" The
+ * agent retrieved both the maternity chunk and the STD chunk (grounding_recall
+ * passed) and then had to pick one label for a ticket that is two tickets:
+ * prenatal coverage is medical, short-term disability is disability. It filed
+ * disability, the dataset said medical, and neither was wrong. The single
+ * enum was forcing a wrong answer regardless of what the model decided.
+ *
+ * Shape, rather than letting triage_ticket be called once per step: a run can
+ * be cut off mid-flight — the budget path does exactly that — and a ticket
+ * with its medical half filed and its disability half lost is worse than
+ * either single label. One call, validated whole, writing one row per entry,
+ * keeps "a run produces one decision" true while letting that decision hold
+ * several records. Per-step calls would also mean dismantling the loop's
+ * terminal semantics and inventing a stop signal.
+ *
+ * A bare triage object still validates, and normalises to a one-entry list.
+ * Thirty of the forty golden cases are single-topic and their behaviour is
+ * unchanged; so is anything already calling this tool with a flat object.
+ */
+export const triageSubmissionSchema = z.preprocess(
+  (raw) => {
+    if (raw === null || typeof raw !== "object") return raw;
+    const v = raw as Record<string, unknown>;
+    // Already the list form.
+    if (Array.isArray(v.triages)) return v;
+    // A bare triage: wrap it. Checked by the presence of a triage's own
+    // fields rather than the absence of `triages`, so a malformed call with
+    // neither shape still fails with a useful message.
+    if ("category" in v || "priority" in v || "citations" in v) {
+      return { triages: [v] };
+    }
+    return v;
+  },
+  z.object({
+    triages: z
+      .array(triageResultSchema)
+      .min(1)
+      .max(MAX_TRIAGES_PER_TICKET)
+      .describe(
+        "One triage per distinct benefits area this ticket covers. Most tickets " +
+          "are one. File more than one only when the ticket genuinely asks about " +
+          "separate areas that belong to different categories — prenatal coverage " +
+          "(medical) alongside how short-term disability applies (disability) is " +
+          "two, while a qualifying life event and the enrollment it triggers is " +
+          "one. Each entry carries its own citations, which must support that " +
+          "entry's own category.",
+      ),
+  }),
+);
 
 /**
  * The system prompt for the tools-disabled final call, in place of
@@ -292,11 +353,35 @@ export function buildRegistry(services: TriageServices): ToolRegistry {
   registry.register({
     name: "triage_ticket",
     description:
-      "TERMINAL. Submit the final triage. Call exactly once, after gathering sufficient evidence. citations must only contain chunk/ticket ids returned by earlier tool calls.",
-    schema: triageResultSchema,
+      "TERMINAL. Submit the final triage. Call exactly once, after gathering sufficient evidence. " +
+      "Pass `triages`: one entry for most tickets, one entry per benefits area when the ticket " +
+      "genuinely spans more than one. citations must only contain chunk/ticket ids returned by " +
+      "earlier tool calls, and each entry's citations must support that entry's own category.",
+    schema: triageSubmissionSchema,
     terminal: true,
-    handler: async (input, ctx) => {
+    handler: async (submission, ctx) => {
       const seen = observed.get(ctx.runId) ?? new Set<string>();
+      const entries = submission.triages;
+
+      // Two entries under one category is a sign the model split by question
+      // rather than by area, which is what the list is for. Rejected rather
+      // than silently written as two rows against the same queue.
+      const categories = entries.map((e) => e.category);
+      const duplicate = categories.find((c, i) => categories.indexOf(c) !== i);
+      if (duplicate) {
+        observed.delete(ctx.runId);
+        throw new ToolValidationError(
+          `Two triages filed under the same category (${duplicate}). File one entry per ` +
+            `benefits area, not one per question: combine them into a single ${duplicate} ` +
+            `triage whose summary covers both parts.`,
+        );
+      }
+
+      // Validated as a unit before anything is written. A partially filed
+      // ticket — the medical half saved, the disability half rejected — is
+      // worse than a rejection the model can correct.
+      for (const [i, input] of entries.entries()) {
+        const where = entries.length > 1 ? ` (entry ${i + 1}, ${input.category})` : "";
 
       // An ungrounded decision is not a decision. All ten escalation cases
       // (5 out_of_scope, 5 adversarial) failed because the agent filed a
@@ -307,35 +392,45 @@ export function buildRegistry(services: TriageServices): ToolRegistry {
       // whole set. Paired with the unseen-id check below, the model cannot
       // cite nothing and cannot cite what it did not retrieve, which leaves
       // escalate_to_human as the only honest exit.
-      if ((input.citations ?? []).length === 0) {
-        observed.delete(ctx.runId);
-        throw new ToolValidationError(
-          seen.size > 0
-            ? `A triage must cite the evidence it rests on, and this call cited none. ` +
-              `Either cite the ids your searches returned (available: ${[...seen].join(", ")}), ` +
-              `or call escalate_to_human if none of them actually answer this ticket.`
-            : `A triage must cite the evidence it rests on, and no search in this run returned any. ` +
-              `Nothing in the policy corpus or the resolved tickets supports an answer here, so call ` +
-              `escalate_to_human with the reason instead of triaging.`,
-        );
+        if ((input.citations ?? []).length === 0) {
+          observed.delete(ctx.runId);
+          throw new ToolValidationError(
+            seen.size > 0
+              ? `A triage must cite the evidence it rests on, and this call cited none${where}. ` +
+                `Either cite the ids your searches returned (available: ${[...seen].join(", ")}), ` +
+                `or call escalate_to_human if none of them actually answer this ticket.`
+              : `A triage must cite the evidence it rests on, and no search in this run returned any. ` +
+                `Nothing in the policy corpus or the resolved tickets supports an answer here, so call ` +
+                `escalate_to_human with the reason instead of triaging.`,
+          );
+        }
+
+        const unseen = (input.citations ?? []).filter((c) => !seen.has(c));
+        if (unseen.length > 0) {
+          observed.delete(ctx.runId);
+          throw new ToolValidationError(
+            `Citations not returned by any earlier tool call in this run${where}: ${unseen.join(", ")}. ` +
+              `Cite only ids from your tool results${seen.size ? ` (available: ${[...seen].join(", ")})` : ""}, ` +
+              `or call the tool again with the unsupported citations removed.`,
+          );
+        }
       }
 
-      const unseen = (input.citations ?? []).filter((c) => !seen.has(c));
-      if (unseen.length > 0) {
-        observed.delete(ctx.runId);
-        throw new ToolValidationError(
-          `Citations not returned by any earlier tool call in this run: ${unseen.join(", ")}. ` +
-            `Cite only ids from your tool results${seen.size ? ` (available: ${[...seen].join(", ")})` : ""}, ` +
-            `or call the tool again with the unsupported citations removed.`,
-        );
-      }
       observed.delete(ctx.runId);
-      await services.saveTriage(input);
+      // Written only after every entry passed. Sequential rather than
+      // concurrent: saveTriage is one insert per record and the ordering is
+      // the order the model filed them in.
+      for (const input of entries) await services.saveTriage(input);
+
+      const filed = entries
+        .map((e) => `${e.category}/${e.priority} [${(e.citations ?? []).join(", ")}]`)
+        .join(" + ");
       return {
-        data: { saved: true },
-        summary: `triage saved: ${input.category}/${input.priority}, citations [${(
-          input.citations ?? []
-        ).join(", ")}]`,
+        data: { saved: true, count: entries.length },
+        summary:
+          entries.length > 1
+            ? `${entries.length} triages saved: ${filed}`
+            : `triage saved: ${filed}`,
       };
     },
   });

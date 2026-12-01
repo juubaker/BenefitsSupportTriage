@@ -357,6 +357,7 @@ export async function* runLoop(
     const resultBlocks: ContentBlock[] = [];
     let unrecoverable = false;
     let terminalResult: TriageResult | undefined;
+    let terminalResults: TriageResult[] | undefined;
 
     for (const { call, res } of executions) {
       if (res.ok) {
@@ -378,7 +379,20 @@ export async function* runLoop(
         const idx = turn.toolCalls.indexOf(call);
         if (idx >= 0) record.toolCalls[idx].args = res.validatedArgs;
         if (registry.isTerminal(call.name)) {
-          terminalResult = res.validatedArgs as TriageResult;
+          // triage_ticket's validated arguments are a submission — a list of
+          // triages, since a ticket can span two benefits areas. Casting the
+          // whole thing to TriageResult, as this did, put {triages:[...]} on
+          // the terminal event, so anything reading result.category got
+          // undefined. The loop's own tests did not catch it because their
+          // fake registry still declared the flat schema; it now uses the
+          // real one.
+          const args = res.validatedArgs as { triages?: TriageResult[] };
+          if (Array.isArray(args.triages)) {
+            terminalResults = args.triages;
+            terminalResult = args.triages[0];
+          } else {
+            terminalResult = res.validatedArgs as TriageResult;
+          }
         }
       } else {
         record.toolResultsSummary.push({
@@ -429,7 +443,12 @@ export async function* runLoop(
     yield { type: "step_completed", record };
 
     if (terminalResult) {
-      yield { type: "terminal", state: "completed", result: terminalResult };
+      yield {
+        type: "terminal",
+        state: "completed",
+        result: terminalResult,
+        ...(terminalResults ? { results: terminalResults } : {}),
+      };
       return { state: "completed", result: terminalResult, stepCount: step, totals };
     }
     if (unrecoverable) {

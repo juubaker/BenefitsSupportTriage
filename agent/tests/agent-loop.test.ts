@@ -3,7 +3,7 @@ import { z } from "zod";
 import { AgentHarness, MemoryRunStore } from "../src/harness.js";
 import { ToolRegistry } from "../src/registry.js";
 import { FakeProvider, type ScriptedTurn } from "../src/testing/fake-provider.js";
-import { buildRegistry, SYSTEM_PROMPT, triageResultSchema } from "../src/tools.js";
+import { buildRegistry, SYSTEM_PROMPT, triageResultSchema, triageSubmissionSchema } from "../src/tools.js";
 import type { AgentEvent, TriageRequest } from "../src/types.js";
 
 const TICKET: TriageRequest = {
@@ -39,7 +39,12 @@ function buildTestRegistry() {
   registry.register({
     name: "triage_ticket",
     description: "terminal",
-    schema: triageResultSchema,
+    // The real schema, not triageResultSchema. While this declared the flat
+    // shape, the loop could cast a submission straight to TriageResult and
+    // put {triages:[...]} on the terminal event with every loop test still
+    // green. A fake whose contract is looser than the real one hides exactly
+    // the bugs these tests exist to catch.
+    schema: triageSubmissionSchema,
     terminal: true,
     handler: async (args) => {
       calls.push({ name: "triage_ticket", args });
@@ -393,8 +398,13 @@ describe("persisted tool arguments", () => {
     ]);
 
     const steps = [...store.steps];
+    // Nested under triages[] since a ticket can file one entry per benefits
+    // area. This is the shape evals/load_run_data() reads, so the two have to
+    // agree: that reader handles both the submission and the older flat form.
     const triage = steps.flatMap((s) => s.toolCalls).find((c) => c.name === "triage_ticket");
-    expect((triage?.args as { citations: string[] }).citations).toEqual(["chunk-qle-12"]);
+    const filed = (triage?.args as { triages: { citations: string[] }[] }).triages;
+    expect(filed).toHaveLength(1);
+    expect(filed[0].citations).toEqual(["chunk-qle-12"]);
 
     const search = steps.flatMap((s) => s.toolCalls).find((c) => c.name === "search_policies");
     expect((search?.args as { k: number }).k).toBe(5);
@@ -650,7 +660,9 @@ describe("a finalized run records its answer", () => {
     // The finalized result went through the same tool the normal path uses,
     // rather than a second copy of saveTriage that could drift from it.
     expect(calls.map((c) => c.name)).toEqual(["search_policies", "triage_ticket"]);
-    expect(calls.at(-1)!.args).toMatchObject({ category: FINAL.category, citations: FINAL.citations });
+    const filed = (calls.at(-1)!.args as { triages: Record<string, unknown>[] }).triages;
+    expect(filed).toHaveLength(1);
+    expect(filed[0]).toMatchObject({ category: FINAL.category, citations: FINAL.citations });
   });
 
   it("does not write a step for the forced call, because the model did not choose it", async () => {

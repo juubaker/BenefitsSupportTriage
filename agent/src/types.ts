@@ -101,7 +101,19 @@ export type AgentEvent =
     }
   | { type: "compaction"; step: number; droppedApproxTokens: number }
   | { type: "step_completed"; record: StepRecord }
-  | { type: "terminal"; state: TerminalState; result?: TriageResult };
+  | {
+      type: "terminal";
+      state: TerminalState;
+      /**
+       * The triage this run filed. For a ticket spanning more than one
+       * benefits area it is the first of several — `results` carries them
+       * all. Kept as a single object so existing consumers (the UI reads
+       * result.category) are unaffected by multi-area tickets.
+       */
+      result?: TriageResult;
+      /** Every triage filed, in the order the model filed them. */
+      results?: TriageResult[];
+    };
 
 // ---------- Persistence records (mirror the Drizzle schema) ----------
 

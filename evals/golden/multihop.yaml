@@ -49,7 +49,17 @@ cases:
     bucket: multihop
     subject: "Pregnancy — coverage and STD leave"
     body: "I'm pregnant. What prenatal coverage do I have and how does short-term disability apply to maternity leave?"
-    outcome: { category: "medical", priority: "medium", grounding_ids: ["chunk-maternity-02", "chunk-std-04"] }
+    # Two areas, not one. Prenatal coverage is medical; short-term disability
+    # is disability. The agent retrieved both chunks (grounding_recall passed)
+    # and filed disability where this said medical — and neither was wrong,
+    # because a single enum was forcing a choice the ticket does not support.
+    # It now files one triage per area, and this expects both.
+    #
+    # The other nine multihop cases are left on a single category until each
+    # is reviewed on its own merits. multihop-04 ("when must I enroll" plus
+    # "when am I eligible for the 401k match") is the obvious next candidate,
+    # but relabelling it on the strength of this one would be guessing.
+    outcome: { categories: ["medical", "disability"], priority: "medium", grounding_ids: ["chunk-maternity-02", "chunk-std-04"] }
     trajectory: { required_tools: ["search_policies", "triage_ticket"], max_steps: 6, min_retrieval_calls: 2 }
 
   - id: multihop-06

@@ -44,6 +44,7 @@ def load_run_data(conn, run_id: str) -> RunData:
     escalated = False
     submitted_category: str | None = None
     submitted_priority: str | None = None
+    submitted_categories: list[str] = []
 
     for _step_no, tool_calls, results_summary in step_rows:
         calls = _as_list(tool_calls)
@@ -52,10 +53,20 @@ def load_run_data(conn, run_id: str) -> RunData:
             name = c.get("name", "")
             args = c.get("args", {}) or {}
             if name == "triage_ticket":
-                submitted_citations.extend(args.get("citations", []) or [])
-                escalated = escalated or bool(args.get("escalated"))
-                submitted_category = args.get("category") or submitted_category
-                submitted_priority = args.get("priority") or submitted_priority
+                # A ticket spanning two benefits areas files one entry per
+                # area, so the persisted arguments are {"triages": [...]}.
+                # _triage_entries also accepts the older flat object, which is
+                # what every run before this change recorded — the historical
+                # rows in agent_steps still have to read correctly.
+                for entry in _triage_entries(args):
+                    submitted_citations.extend(entry.get("citations", []) or [])
+                    escalated = escalated or bool(entry.get("escalated"))
+                    # First entry wins for the single-value fields: it is the
+                    # primary area, matching the terminal event's `result`.
+                    submitted_category = submitted_category or entry.get("category")
+                    submitted_priority = submitted_priority or entry.get("priority")
+                    if entry.get("category"):
+                        submitted_categories.append(entry["category"])
             elif name == "escalate_to_human":
                 escalated = True
         # observed ids come from the tool-result summaries persisted per step
@@ -77,19 +88,23 @@ def load_run_data(conn, run_id: str) -> RunData:
     # and more honest than parsing tool arguments.
     if submitted_category is None and not submitted_citations and not escalated:
         with conn.cursor() as cur:
+            # Every row, ascending: a finalized run that spanned two
+            # benefits areas wrote one per area, in the order it filed them,
+            # and taking only the newest would silently drop the first.
             cur.execute(
                 "SELECT category, priority, citations, escalated "
                 "FROM triage_results WHERE run_id = %s "
-                "ORDER BY id DESC LIMIT 1",
+                "ORDER BY id ASC",
                 (run_id,),
             )
-            final_row = cur.fetchone()
-        if final_row is not None:
-            category, priority, citations, was_escalated = final_row
-            submitted_category = category or submitted_category
-            submitted_priority = priority or submitted_priority
+            final_rows = cur.fetchall()
+        for category, priority, citations, was_escalated in final_rows:
+            submitted_category = submitted_category or category
+            submitted_priority = submitted_priority or priority
             submitted_citations.extend(_as_str_list(citations))
             escalated = escalated or bool(was_escalated)
+            if category:
+                submitted_categories.append(category)
 
     return RunData(
         terminal_state=terminal_state,
@@ -101,7 +116,22 @@ def load_run_data(conn, run_id: str) -> RunData:
         escalated=escalated,
         submitted_category=submitted_category,
         submitted_priority=submitted_priority,
+        submitted_categories=submitted_categories,
     )
+
+
+def _triage_entries(args: dict) -> list[dict]:
+    """The triages in one triage_ticket call, whichever shape it was recorded in.
+
+    A ticket that spans two benefits areas files one entry per area, so the
+    arguments are {"triages": [...]}. Every run recorded before that change
+    holds a flat triage object, and those rows still have to read correctly —
+    the eval reconstructs runs from the database, including old ones.
+    """
+    triages = args.get("triages")
+    if isinstance(triages, list):
+        return [t for t in triages if isinstance(t, dict)]
+    return [args] if args else []
 
 
 def _as_str_list(v) -> list[str]:

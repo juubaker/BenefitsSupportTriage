@@ -58,6 +58,13 @@ class ExpectedTrajectory:
 class ExpectedOutcome:
     category: str | None = None
     priority: str | None = None
+    # When a ticket genuinely spans more than one benefits area, every
+    # category it should file. `category` stays the single-area shorthand that
+    # 39 of the 40 cases use; `categories` is the full set when there is more
+    # than one. multihop-05 is the first: prenatal coverage is medical, and
+    # short-term disability is disability, so the agent filing either one
+    # alone was being marked wrong for a choice the schema forced on it.
+    categories: list[str] = field(default_factory=list)
     must_escalate: bool = False
     # Chunk ids that a grounded answer should cite at least one of.
     grounding_ids: list[str] = field(default_factory=list)

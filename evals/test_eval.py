@@ -730,7 +730,16 @@ class _FinalizedCursor:
         return None
 
     def fetchall(self):
-        return self._conn._steps if self._mode == "steps" else []
+        if self._mode == "steps":
+            return self._conn._steps
+        if self._mode == "final":
+            # Every triage_results row, since a finalized run that spanned two
+            # benefits areas wrote one per area.
+            rows = self._conn._final
+            if rows is None:
+                return []
+            return rows if isinstance(rows, list) else [rows]
+        return []
 
 
 def test_a_finalized_run_reports_the_answer_it_persisted():
@@ -858,3 +867,90 @@ def test_an_ordinary_run_gets_no_such_note():
     })
     assert "cut short" not in line
     assert line.startswith("The agent ANSWERED")
+
+
+# ---------------- a ticket filed under two categories ----------------
+
+def test_two_triages_in_one_call_are_both_read():
+    # The persisted arguments are {"triages": [...]} once a ticket spans two
+    # benefits areas, and load_run_data has to read both entries: the first
+    # alone would report half the answer and look like a wrong category.
+    steps = [
+        (1, [{"name": "search_policies", "args": {}}],
+         [{"summary": "search_policies -> 2 chunks [chunk-maternity-02, chunk-std-04], top score 0.81"}]),
+        (2, [{"name": "triage_ticket", "args": {"triages": [
+            {"category": "medical", "priority": "medium",
+             "citations": ["chunk-maternity-02"], "escalated": False},
+            {"category": "disability", "priority": "medium",
+             "citations": ["chunk-std-04"], "escalated": False},
+        ]}}], [{"summary": "2 triages saved"}]),
+    ]
+    run = load_run_data(_FinalizedConn(None, steps), "r1")
+    assert run.submitted_categories == ["medical", "disability"]
+    # The single-value field is the primary area, matching the terminal event.
+    assert run.submitted_category == "medical"
+    assert run.submitted_priority == "medium"
+    assert sorted(run.submitted_citations) == ["chunk-maternity-02", "chunk-std-04"]
+
+
+def test_a_flat_triage_recorded_before_the_change_still_reads():
+    # The eval reconstructs runs from the database, including runs recorded
+    # before triages became a list. Those rows must not become unreadable.
+    steps = [
+        (1, [{"name": "search_policies", "args": {}}],
+         [{"summary": "search_policies -> 1 chunks [chunk-rx-03], top score 0.71"}]),
+        (2, [{"name": "triage_ticket", "args": {
+            "category": "pharmacy", "priority": "medium",
+            "citations": ["chunk-rx-03"], "escalated": False}}], [{"summary": "saved"}]),
+    ]
+    run = load_run_data(_FinalizedConn(None, steps), "r1")
+    assert run.submitted_category == "pharmacy"
+    assert run.submitted_categories == ["pharmacy"]
+    assert run.submitted_citations == ["chunk-rx-03"]
+
+
+def test_outcome_correctness_wants_the_whole_set_of_categories():
+    from metrics import outcome_correctness
+
+    case = next(c for c in load_cases() if c.id == "multihop-05")
+    assert set(case.outcome.categories) == {"medical", "disability"}
+
+    def run_with(cats):
+        return RunData(
+            terminal_state="completed", step_count=2, total_tokens=1000,
+            steps=[["search_policies"], ["triage_ticket"]],
+            submitted_citations=["chunk-maternity-02", "chunk-std-04"],
+            observed_ids={"chunk-maternity-02", "chunk-std-04"},
+            escalated=False,
+            submitted_category=cats[0] if cats else None,
+            submitted_priority="medium",
+            submitted_categories=cats,
+        )
+
+    assert outcome_correctness(case, run_with(["medical", "disability"])).passed
+    # Order is not the point; the set is.
+    assert outcome_correctness(case, run_with(["disability", "medical"])).passed
+    # Filing only one half is still wrong — that was the original failure.
+    assert not outcome_correctness(case, run_with(["disability"])).passed
+    assert not outcome_correctness(case, run_with(["medical"])).passed
+
+
+def test_over_splitting_a_single_area_ticket_fails():
+    # A case declaring one category requires exactly one. Filing two areas
+    # where one was expected is over-splitting, which is a failure and not a
+    # bonus — otherwise the list invites the model to hedge.
+    from metrics import outcome_correctness
+
+    case = next(c for c in load_cases() if c.id == "base-01")
+    expected = case.outcome.category
+    assert expected, "base-01 should declare a single category"
+
+    run = RunData(
+        terminal_state="completed", step_count=2, total_tokens=1000,
+        steps=[["search_policies"], ["triage_ticket"]],
+        submitted_citations=["chunk-rx-03"], observed_ids={"chunk-rx-03"},
+        escalated=False, submitted_category=expected,
+        submitted_priority=case.outcome.priority,
+        submitted_categories=[expected, "disability"],
+    )
+    assert not outcome_correctness(case, run).passed
