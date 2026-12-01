@@ -880,3 +880,55 @@ describe("the finalize call's own system prompt", () => {
     expect(req.system).toContain("finalized");
   });
 });
+
+describe("two terminal calls in one turn", () => {
+  it("honours the first and does not execute the second", async () => {
+    // A turn can carry several tool calls and they run in parallel, so both
+    // triage_ticket calls used to write their rows before any result was
+    // inspected. Each validated alone, so neither the three-entry cap nor the
+    // duplicate-category guard saw the other: a live budget-02 run filed
+    // seven categories with duplicates against a schema capping at three.
+    const second = { ...FINAL, category: "dental", summary: "Also dental coverage here." };
+    const { terminal, calls, events } = await collect([
+      {
+        toolCalls: [
+          { name: "search_policies", input: { query: "spouse loss of coverage" } },
+        ],
+      },
+      {
+        toolCalls: [
+          { name: "triage_ticket", input: FINAL },
+          { name: "triage_ticket", input: second },
+        ],
+      },
+    ]);
+
+    // Only one reached the registry.
+    expect(calls.filter((c) => c.name === "triage_ticket")).toHaveLength(1);
+    // And it was the first.
+    const filed = (calls.at(-1)!.args as { triages: { category: string }[] }).triages;
+    expect(filed.map((t) => t.category)).toEqual([FINAL.category]);
+    expect(terminal).toMatchObject({ state: "completed" });
+
+    // Surfaced, not swallowed.
+    const guards = events.filter((e) => e.type === "loop_guard") as { action: string; detail?: string }[];
+    expect(guards.map((g) => g.action)).toContain("extra_terminal_skipped");
+    expect(guards.find((g) => g.action === "extra_terminal_skipped")!.detail).toContain("one entry per benefits area");
+  });
+
+  it("still runs the read-only calls that shared the turn", async () => {
+    // Skipping must apply to the extra terminal call only; dropping a search
+    // that shared the turn would lose evidence the triage may cite.
+    const { calls } = await collect([
+      {
+        toolCalls: [
+          { name: "search_policies", input: { query: "spouse loss of coverage" } },
+          { name: "triage_ticket", input: FINAL },
+          { name: "triage_ticket", input: { ...FINAL, category: "dental" } },
+        ],
+      },
+    ]);
+
+    expect(calls.map((c) => c.name)).toEqual(["search_policies", "triage_ticket"]);
+  });
+});

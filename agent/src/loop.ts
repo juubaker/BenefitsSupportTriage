@@ -346,11 +346,62 @@ export async function* runLoop(
       yield { type: "tool_call", step, name: c.name, args: c.input };
     }
 
+    // At most one terminal call per turn, decided BEFORE execution.
+    //
+    // A turn can carry several tool calls and they run in parallel here, so
+    // two triage_ticket calls in one turn both wrote their rows before any
+    // result was inspected. Each validated on its own, so neither the
+    // three-entry cap nor the duplicate-category guard saw the other: a live
+    // budget-02 run filed seven categories with duplicates
+    // (enrollment, spending_accounts, dental, retirement, then three of them
+    // again) against a schema that caps at three and refuses repeats.
+    //
+    // The hole predates multi-area triages — two single-category calls each
+    // wrote a row, and the eval took the first with `or`, so it was invisible.
+    // Comparing the whole set exposed it.
+    //
+    // Skipped rather than failed-as-a-batch: the first terminal call is a
+    // complete decision, and discarding it because the model also emitted a
+    // second would throw away a good answer. The skip is surfaced, not
+    // swallowed.
+    let terminalTaken = false;
+    const planned = turn.toolCalls.map((c) => {
+      if (!registry.isTerminal(c.name)) return { call: c, skipped: false };
+      if (terminalTaken) return { call: c, skipped: true };
+      terminalTaken = true;
+      return { call: c, skipped: false };
+    });
+
+    for (const { call, skipped } of planned) {
+      if (skipped) {
+        yield {
+          type: "loop_guard",
+          step,
+          tool: call.name,
+          action: "extra_terminal_skipped",
+          detail:
+            "a terminal tool was already called in this turn; file one triage_ticket " +
+            "call with one entry per benefits area, not several calls",
+        };
+      }
+    }
+
     const executions = await Promise.all(
-      turn.toolCalls.map((c) =>
-        registry
-          .execute(c.name, c.input, { runId, step, signal: opts.signal })
-          .then((res) => ({ call: c, res })),
+      planned.map(({ call: c, skipped }) =>
+        skipped
+          ? Promise.resolve({
+              call: c,
+              res: {
+                ok: false as const,
+                kind: "validation" as const,
+                error:
+                  "Ignored: a terminal tool was already called in this turn. Submit one " +
+                  "triage_ticket call whose `triages` holds one entry per benefits area.",
+              },
+            })
+          : registry
+              .execute(c.name, c.input, { runId, step, signal: opts.signal })
+              .then((res) => ({ call: c, res })),
       ),
     );
 

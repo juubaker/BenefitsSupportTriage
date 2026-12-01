@@ -77,12 +77,17 @@ export type AgentEvent =
       // final_unparseable: the final call produced nothing usable — the
       // provider errored, the model answered in prose, or the JSON was cut
       // off. Previously a bare catch discarded all three indistinguishably.
+      // extra_terminal_skipped: the turn carried more than one terminal call.
+      // The first is honoured and the rest are not executed — they run in
+      // parallel, so without this each one wrote its own rows and no guard
+      // could see the others.
       action:
         | "nudged"
         | "forcing_final"
         | "final_rejected"
         | "final_persist_failed"
-        | "final_unparseable";
+        | "final_unparseable"
+        | "extra_terminal_skipped";
       /** Why, when the action alone does not say it. */
       detail?: string;
     }
