@@ -103,26 +103,72 @@ export async function* runLoop(
       signal: opts.signal,
     };
     let result: TriageResult | undefined;
+    // The chat call and the parsing are separated so their failures are
+    // distinguishable. Previously both lived in one try with a bare
+    // `catch { result = undefined }`, which discarded the reason entirely: a
+    // run terminated with no result and nothing said whether the provider
+    // errored, the model answered in prose, or the JSON was cut off
+    // mid-string. A probe at reserveForFinal 400 produced exactly that —
+    // {"type":"terminal","state":"budget_exhausted"} with no result and no
+    // guard — and the cause could not be read off anything the run emitted.
+    // Same mistake as the provider failover that hid behind a tracing flag.
+    let turn: Awaited<ReturnType<typeof provider.chat>> | undefined;
     try {
-      const turn = await provider.chat(finalReq);
+      turn = await provider.chat(finalReq);
       totals.inputTokens += turn.usage.inputTokens;
       totals.outputTokens += turn.usage.outputTokens;
+    } catch (err) {
+      yield {
+        type: "loop_guard",
+        step: currentStep,
+        tool: "triage_ticket",
+        action: "final_unparseable",
+        detail: `provider failed on the final call: ${
+          err instanceof Error ? err.message.split("\n")[0] : String(err)
+        }`,
+      };
+    }
+
+    if (turn) {
       // Validate like a real tool call: this path bypasses the tool schema, so
       // without it a finalized run can return a category outside the taxonomy
       // or `escalated` as the string "false". Anything the schema rejects is
       // not a decision worth recording.
-      const parsed = finalResultSchema.safeParse(JSON.parse(turn.text.trim()));
-      result = parsed.success ? (parsed.data as TriageResult) : undefined;
-      if (!parsed.success) {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(turn.text.trim());
+      } catch {
+        // stopReason is the whole diagnosis here. max_tokens means the budget
+        // left room to start the answer but not to finish it, which is a
+        // budget problem; end_turn with unparseable text means the model
+        // answered in prose, which is a prompt problem. Guessing between
+        // those two cost a round trip.
         yield {
           type: "loop_guard",
           step: currentStep,
           tool: "triage_ticket",
-          action: "final_rejected",
+          action: "final_unparseable",
+          detail:
+            turn.stopReason === "max_tokens"
+              ? `final answer truncated at reserveForFinal=${budget.reserveForFinal} tokens: ${JSON.stringify(turn.text.slice(-120))}`
+              : `final answer was not JSON (stopReason=${turn.stopReason}): ${JSON.stringify(turn.text.slice(0, 200))}`,
         };
       }
-    } catch {
-      result = undefined; // unparseable best-effort -> terminal without result
+      if (raw !== undefined) {
+        const parsed = finalResultSchema.safeParse(raw);
+        result = parsed.success ? (parsed.data as TriageResult) : undefined;
+        if (!parsed.success) {
+          yield {
+            type: "loop_guard",
+            step: currentStep,
+            tool: "triage_ticket",
+            action: "final_rejected",
+            detail: parsed.error.issues
+              .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
+              .join("; "),
+          };
+        }
+      }
     }
     // Persist it, exactly as a terminal tool call would.
     //

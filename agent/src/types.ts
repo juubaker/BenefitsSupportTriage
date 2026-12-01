@@ -73,7 +73,18 @@ export type AgentEvent =
       // final_persist_failed: the finalized result was valid but could not be
       // written to triage_results. The caller still gets the answer; this says
       // the run has no record, which is otherwise invisible.
-      action: "nudged" | "forcing_final" | "final_rejected" | "final_persist_failed";
+      //
+      // final_unparseable: the final call produced nothing usable — the
+      // provider errored, the model answered in prose, or the JSON was cut
+      // off. Previously a bare catch discarded all three indistinguishably.
+      action:
+        | "nudged"
+        | "forcing_final"
+        | "final_rejected"
+        | "final_persist_failed"
+        | "final_unparseable";
+      /** Why, when the action alone does not say it. */
+      detail?: string;
     }
   /**
    * The primary provider failed and the run restarted on the fallback. Carries

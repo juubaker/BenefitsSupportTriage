@@ -734,3 +734,76 @@ describe("a finalized run records its answer", () => {
     expect(guards.map((g) => g.action)).toContain("final_persist_failed");
   });
 });
+
+describe("why a finalized run had no answer", () => {
+  async function finalizeWith(finalTurn: ScriptedTurn) {
+    const { registry } = buildTestRegistry();
+    const provider = new FakeProvider([
+      {
+        toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+        usage: { inputTokens: 1_400, outputTokens: 200 },
+      },
+      finalTurn,
+    ]);
+    const harness = new AgentHarness({
+      providers: { ollama: provider },
+      defaultProvider: "ollama",
+      registryFor: () => registry,
+      store: new MemoryRunStore(),
+      systemPrompt: "test system prompt",
+    });
+    const events: AgentEvent[] = [];
+    for await (const e of harness.run(TICKET, {
+      tokenBudget: { maxRunTokens: 2_000, reserveForFinal: 500 },
+    })) {
+      events.push(e);
+    }
+    return {
+      events,
+      guards: events.filter((e) => e.type === "loop_guard") as { action: string; detail?: string }[],
+      terminal: events.find((e) => e.type === "terminal"),
+    };
+  }
+
+  it("names truncation when the budget cut the answer off", async () => {
+    // The failure this exists for: a probe at reserveForFinal=400 returned
+    // {"type":"terminal","state":"budget_exhausted"} with no result and no
+    // guard at all. A bare `catch { result = undefined }` had discarded the
+    // reason, so there was no way to tell a cut-off answer from prose.
+    const { guards, terminal } = await finalizeWith({
+      text: '{"category":"enrollment","priority":"high","summary":"QLE: spousal loss of cove',
+      stopReason: "max_tokens",
+    });
+
+    expect(terminal).toMatchObject({ state: "budget_exhausted" });
+    const g = guards.find((x) => x.action === "final_unparseable");
+    expect(g).toBeDefined();
+    expect(g!.detail).toContain("truncated");
+    // The number matters: it says which knob to turn.
+    expect(g!.detail).toContain("reserveForFinal=500");
+  });
+
+  it("names prose when the model did not answer in JSON", async () => {
+    // A different fix entirely — this one is the prompt, not the budget.
+    const { guards } = await finalizeWith({
+      text: "Based on the policy I found, this looks like a qualifying life event.",
+      stopReason: "end_turn",
+    });
+
+    const g = guards.find((x) => x.action === "final_unparseable");
+    expect(g).toBeDefined();
+    expect(g!.detail).toContain("not JSON");
+    expect(g!.detail).toContain("end_turn");
+  });
+
+  it("says which field the schema rejected, not just that it rejected something", async () => {
+    const { guards } = await finalizeWith({
+      text: '{"category":"benefits","priority":"high","summary":"a summary long enough","citations":["chunk-qle-12"],"escalated":false}',
+      stopReason: "end_turn",
+    });
+
+    const g = guards.find((x) => x.action === "final_rejected");
+    expect(g).toBeDefined();
+    expect(g!.detail).toContain("category");
+  });
+});

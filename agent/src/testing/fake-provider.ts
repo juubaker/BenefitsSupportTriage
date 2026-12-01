@@ -9,6 +9,13 @@ export interface ScriptedTurn {
   text?: string;
   toolCalls?: Array<{ name: string; input: unknown }>;
   usage?: { inputTokens?: number; outputTokens?: number };
+  /**
+   * Override the derived stop reason. Needed for "max_tokens": a truncated
+   * final answer is indistinguishable from prose without it, and that is
+   * exactly the case finalize() has to tell apart — truncation means the
+   * budget is wrong, prose means the prompt is.
+   */
+  stopReason?: ProviderTurn["stopReason"];
   /** Assert on the request the loop actually sent for this turn. */
   expect?: (req: ChatRequest) => void;
   throwError?: Error;
@@ -48,7 +55,7 @@ export class FakeProvider implements ProviderAdapter {
     return {
       text,
       toolCalls,
-      stopReason: toolCalls.length > 0 ? "tool_use" : "end_turn",
+      stopReason: turn.stopReason ?? (toolCalls.length > 0 ? "tool_use" : "end_turn"),
       usage: {
         provider: this.name,
         model: this.model,
