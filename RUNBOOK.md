@@ -251,6 +251,12 @@ Alert on relative jumps, not absolute numbers.
 | Duplicate retrieval hits | Ingest ran twice (it appends) | `TRUNCATE … RESTART IDENTITY;` then re-ingest once |
 | Grounded route ignores `LLM_PROVIDER` | `draftGrounded` hardcoded a provider | Ensure it calls `providers.draft.draftGrounded`, not a direct fetch |
 | `Ollama embed failed ECONNREFUSED` | Ollama not running | `ollama serve`; `ollama pull nomic-embed-text` |
+| Run starts on `anthropic` then immediately restarts on `ollama`/llama3.1 | Anthropic call failed; the harness fails over by design | The `provider_failover` SSE event and the server log now carry the reason. `cd agent && npm run provider-check` to get it directly: `status=400` + "credit balance is too low" is an empty account (Console → Plans & Billing) — this was the real cause for weeks; `401` bad key, `403` key not permitted for the model, `404` wrong `ANTHROPIC_MODEL`, `429`/`529` retry |
+| A suite degrades partway through: cases ending `aborted` or `max_steps`, `category=None`, `grounding_recall 0.00`, and the failures are the slow ones | A provider stream was cut mid-flight. `/tmp/dev.log` shows `provider ... failed on run ...: terminated cause=terminated` | Expected to be absorbed by the provider retry (3 attempts, backoff + jitter). If it still happens, raise `AGENT_PROVIDER_ATTEMPTS`, and check whether the account's rate limits are being hit by 40 back-to-back runs |
+| Eval scorecard looks like a Claude result but the numbers are suspiciously poor | The suite scored the fallback; `agent_runs.provider` records the request, not what ran | `providers.failed_over` in the scorecard names the affected cases, and the gate now fails on a fallback. Pin the model with `python run.py --suite nightly --provider anthropic` |
+| `GATE FAILED: N runs in a row never started`, stopping after 3 cases early in a suite | The provider account is out of credit, or the key/app is otherwise dead — the runner gives up after 3 consecutive dead starts rather than grinding through the rest at ~15s and one request each | `tail -200 /tmp/app.log` (or CI's "app log" step) for the actual provider error, usually `400 "credit balance is too low"`. Top up at Console → Plans & Billing, then re-dispatch |
+| CI: `PREFLIGHT FAILED: --provider anthropic is not configured on the server`, even though `ANTHROPIC_API_KEY` is visibly set on the eval step | The composite action (`triage-stack`) starts the app in its own step, which does not inherit the calling job's secrets — the app registers only the providers it was started with, so it comes up `ollama`-only | Pass `anthropic-api-key:` to the `triage-stack` action itself, not just to the gate step's `env:` (see `.github/actions/triage-stack/action.yml`) |
+| CI: smoke or nightly reports a clean result that never actually happened | `ANTHROPIC_API_KEY` was genuinely unset on the repo, and the old key-check step treated that the same as "fork PR with no secrets" | The gate now fails outright when the secret is missing on this repo's own run; only a fork's PR gets the silent skip |
 
 ---
 
@@ -289,3 +295,63 @@ include it in DB backups if its history matters.
 | `PRECEDENT_K` | 3 | retrieval | precedents retrieved |
 | `MIN_SIMILARITY` | 0.45 | retrieval | cosine floor + abstention threshold |
 | `DRAFT_MODEL` | per adapter | draft | model the draft provider uses |
+
+---
+
+## 12. The v2 agent, evals and CI
+
+Everything above is the v1 grounded-draft route. The agent (`agent/`) is a
+separate pipeline with its own ports/adapters, its own Drizzle schema and
+its own retrieval floors — it's what backs `POST /api/triage`, the eval
+suite, and the GitHub Actions gates. Optional for the grounded-draft flow
+above; required for anything in `evals/` or in CI.
+
+### 12.1 Build and migrate
+
+```bash
+npm run agent:build
+psql "$DATABASE_URL" -f agent/src/db/migrations/0001_triage_results.sql
+npm run dev                          # mounts POST /api/triage once the build exists
+```
+
+The agent's retrieval floors are **not** the v1 `MIN_SIMILARITY` env var
+above — they're separate constants in
+`agent/src/services/pg-triage-services.ts`: `DEFAULT_MIN_SIMILARITY = 0.59`
+(policy chunks) and `DEFAULT_TICKET_MIN_SIMILARITY = 0.60` (resolved
+tickets), measured against the agent's own retrieval queries rather than
+chosen by feel. Changing the corpus or the embedding model means
+re-measuring with `evals/query_probe.py`, not just re-ingesting.
+
+### 12.2 Running the evals
+
+```bash
+cd evals
+cp wiring.example.py wiring.py       # set AGENT_APP_URL if not localhost:3001
+python run.py --suite smoke   --provider anthropic     # 10 cases, deterministic
+python run.py --suite nightly --provider anthropic     # 40 cases + judge, ~20-25 min
+```
+
+A suite gives up after 3 consecutive runs that never start — a dead
+provider, key or app — instead of grinding through the rest at a cost of
+~15s and one request each; see the troubleshooting rows below.
+`evals/query_probe.py "<query>" --expect <chunk_key>` answers "why didn't
+this query find that chunk" for one arbitrary query, including the chunk's
+rank, which `policy_floor.py` can't, since it scores the whole ticket text
+rather than the agent's own refined per-topic queries.
+
+### 12.3 CI
+
+`.github/workflows/eval.yml` runs three jobs on every PR: `unit` (no
+secrets, runs on forks), `smoke` (10 deterministic cases pinned to Claude,
+needs `ANTHROPIC_API_KEY` as a repo secret), and `nightly` (all 40 cases
+plus the judge, on the 7am UTC cron, a `v*` tag, or by hand). Dispatch
+either gate on demand:
+
+```bash
+gh workflow run eval.yml --ref <branch> -f suite=smoke
+gh workflow run eval.yml --ref <branch> -f suite=nightly
+```
+
+Both gate jobs now fail fast if `ANTHROPIC_API_KEY` isn't set as a repo
+secret, rather than silently skipping — see the troubleshooting rows below
+for what that silent skip hid and what replaced it.
