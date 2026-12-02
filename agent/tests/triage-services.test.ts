@@ -420,21 +420,34 @@ describe("taxonomy guidance in the tool schema", () => {
     expect(text).toContain("31-day window");
   });
 
-  it("explains when to file more than one triage", () => {
-    // The list is useless if nothing tells the model what it is for; without
-    // this, a single-area ticket could plausibly come back as two entries.
+  it("points at the system prompt rather than carrying the policy itself", () => {
+    // The how-many-triages rule used to live here, several hundred words
+    // nested inside triages[] beside the category and priority rubrics. The
+    // model followed it unevenly: multihop-08 split 9 times in 10, and
+    // budget-02 kept filing three triages for a ticket whose last sentence
+    // ranks its own questions — a rule this text stated and the model did not
+    // act on. Run-wide behaviour belongs in the system prompt; a field
+    // description describes the field.
     const text = schemaText();
 
-    expect(text).toContain("One triage per benefits area the ticket asks you to ACT ON");
-    expect(text).toContain("prenatal coverage");
-    // Two independent asks are two; a question about the CONSEQUENCE of
-    // another is one. 07 and 10 were mislabelled as two until five runs each
-    // showed the model reading them the second way — correctly.
-    expect(text).toContain("two INDEPENDENT questions");
-    expect(text).toContain("CONSEQUENCE of the");
-    // And budget-02's half: four topics with one marked time-sensitive.
-    expect(text).toContain("ranks their own questions");
-    expect(text).toContain("one triage, not four");
+    expect(text).toContain("One entry per benefits area being triaged");
+    expect(text).toContain("see the system prompt");
+    // The policy itself is gone from here.
+    expect(text).not.toContain("INDEPENDENT questions");
+    expect(text).not.toContain("ranks their own questions");
+  });
+
+  it("states the how-many-triages rule in the system prompt", () => {
+    // All three parts, each earned by a case: two independent asks are two
+    // (multihop-05, 08), a consequence is one (multihop-07, 10), and an
+    // employee who ranks their own questions has already chosen (budget-02).
+    expect(SYSTEM_PROMPT).toContain("How many triages to file");
+    expect(SYSTEM_PROMPT).toContain("two INDEPENDENT questions");
+    expect(SYSTEM_PROMPT).toContain("CONSEQUENCE of the first");
+    expect(SYSTEM_PROMPT).toContain("ranks their own questions");
+    // And the part that the budget notice could not fix on its own: having
+    // the evidence to hand is not a reason to file triages nobody asked for.
+    expect(SYSTEM_PROMPT).toContain("already gathered evidence on the others");
   });
 
   it("keeps the guidance and the enum in step", () => {

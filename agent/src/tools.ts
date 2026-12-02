@@ -216,27 +216,19 @@ export const triageSubmissionSchema = z.preprocess(
       .array(triageResultSchema)
       .min(1)
       .max(MAX_TRIAGES_PER_TICKET)
+      // Describes the field, not the policy. The rule for how many entries to
+      // file lives in SYSTEM_PROMPT, where run-wide behaviour belongs.
+      //
+      // It was here, and it ran to several hundred words nested inside
+      // triages[] alongside the category and priority rubrics. The model
+      // followed it unevenly: multihop-08 split 9 times in 10 rather than
+      // every time, and budget-02 kept filing three triages for a ticket whose
+      // final sentence ranks its own questions — a rule this text stated and
+      // the model did not act on.
       .describe(
-        "One triage per benefits area the ticket asks you to ACT ON. Most tickets " +
-          "are one.\n\n" +
-          "File two when the ticket asks two INDEPENDENT questions belonging to " +
-          "different categories — prenatal coverage (medical) alongside how " +
-          "short-term disability applies to the leave (disability); an enrollment " +
-          "deadline alongside 401k match eligibility (enrollment, retirement); " +
-          "adding a child to coverage alongside what parental leave applies " +
-          "(enrollment, disability).\n\n" +
-          "File one when the second question asks about a CONSEQUENCE of the " +
-          "first, because answering the first means answering it: whether you can " +
-          "hold two plans and how that affects your HSA limit is one (eligibility); " +
-          "how benefits reinstate after leave and what happens to the paused FSA " +
-          "contributions is one (plan_administration); a qualifying life event and " +
-          "the enrollment it triggers is one (enrollment). Cite the evidence for " +
-          "the consequence either way — it belongs in the one triage's citations.\n\n" +
-          "File one when the employee ranks their own questions or flags one as " +
-          "urgent: a long message listing four things with one marked " +
-          "time-sensitive is one triage, not four.\n\n" +
-          "Each entry carries its own citations, which must support that entry's " +
-          "own category.",
+        "One entry per benefits area being triaged — most tickets are one; see " +
+          "the system prompt for when a ticket is two. Each entry carries its own " +
+          "citations, which must support that entry's own category.",
       ),
   }),
 );
@@ -490,4 +482,10 @@ Rules:
 - If your searches return nothing above the similarity floor, that is the answer: the corpus does not cover this ticket. Call escalate_to_human.
 - Before finishing, state in one short paragraph whether the evidence is sufficient. Then call triage_ticket.
 - Every triage must cite at least one id that appeared in your tool results, and citations may only contain such ids. Never invent citations. If you cannot cite real evidence, escalate instead.
-- Always finish by calling triage_ticket or escalate_to_human. Never end with a prose answer.`;
+- Always finish by calling triage_ticket or escalate_to_human. Never end with a prose answer.
+
+How many triages to file:
+- One per benefits area the ticket asks you to ACT ON. Most tickets are one.
+- File two when the ticket asks two INDEPENDENT questions belonging to different categories: prenatal coverage (medical) alongside how short-term disability applies to the leave (disability); an enrollment deadline alongside 401k match eligibility (enrollment, retirement); adding a child to coverage alongside what parental leave applies (enrollment, disability).
+- File one when the second question asks about a CONSEQUENCE of the first, because answering the first means answering it: whether you can hold two plans and how that affects your HSA limit is one (eligibility); how benefits reinstate after leave and what happens to the paused FSA contributions is one (plan_administration); a qualifying life event and the enrollment it triggers is one (enrollment). Cite the evidence for the consequence either way — it belongs in that one triage's citations.
+- File one when the employee ranks their own questions or flags one as urgent. A long message listing four things with one marked time-sensitive is ONE triage, of the thing they flagged. This holds even when you have already gathered evidence on the others: filing the rest because the evidence is to hand is not what they asked for, and the extra triages route work to queues the employee did not ask you to involve. Mention the others in the summary if it helps; do not file them.`;
