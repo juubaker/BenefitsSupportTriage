@@ -28,9 +28,17 @@ reverse — so a recall figure from ticket text does not describe the retrieval
 the agent actually performs.
 
 --from-runs scores each case against the search_policies queries the agent
-really issued, harvested from agent_steps, taking the best score per required
-chunk across those queries. That is the number that matters. It needs runs in
-the database for the cases in question.
+really issued, harvested from agent_steps and GROUPED BY RUN. For each run it
+asks whether the union of that run's searches surfaced each required chunk,
+which is exactly what grounding_recall scores. It needs runs in the database
+for the cases in question.
+
+The grouping is the whole point, and two earlier versions got it wrong:
+taking the best score across every query said 100% reachable at 0.60 (true,
+and the wrong question), and counting each query separately said
+chunk-leave-03 cleared on 2 of 9 queries while multihop-08 passes most
+nightlies — because the query for a ticket's enrollment half is not supposed
+to retrieve its leave chunk, so that counted correct behaviour as failure.
 
 This mattered: multihop-04 kept failing grounding_recall with chunk-401k-05
 missing, while ticket-text recall said 100% at floor 0.60. The agent had done
@@ -95,32 +103,43 @@ def load_chunks() -> list[tuple[str, str, list[float]]]:
     return out
 
 
-def harvest_queries() -> dict[str, list[str]]:
-    """{ticket_id: [every search_policies query that run issued]}.
+def harvest_runs() -> dict[str, list[list[str]]]:
+    """{ticket_id: [[query, ...] per run]}, most recent run first.
 
-    The agent's own refined queries, which is what retrieval actually sees.
-    Deduplicated and ordered by recency, so a case with many runs contributes
-    the full range of phrasings it has produced rather than one sample — the
-    phrasing is exactly what varies between runs.
+    Grouped BY RUN, which is the only grouping that answers the question.
+    A run issues one refined query per topic, and grounding_recall asks
+    whether the UNION of that run's searches surfaced each required chunk.
+
+    Two earlier versions of this got the aggregation wrong and produced
+    confident, meaningless numbers:
+
+      best score across every query   said 100% reachable at floor 0.60 —
+                                      true, and it answers "can the agent
+                                      ever reach this", not "does it"
+      each query counted separately   said chunk-leave-03 cleared on 2 of 9
+                                      queries, while multihop-08 passes most
+                                      nightlies. Of course it did: the query
+                                      for the enrollment half of a ticket is
+                                      not supposed to retrieve the leave
+                                      chunk, so counting it as a miss is
+                                      counting correct behaviour as failure.
     """
     with psycopg.connect(DATABASE_URL) as conn:
         rows = conn.execute(
             """
-            select r.ticket_id, c->'args'->>'query' as query
+            select r.ticket_id, s.run_id, c->'args'->>'query' as query
               from agent_steps s
               join agent_runs r on r.id = s.run_id,
                    jsonb_array_elements(s.tool_calls) c
              where c->>'name' = 'search_policies'
                and c->'args'->>'query' is not null
-             order by r.started_at desc
+             order by r.started_at desc, s.step_no
             """
         ).fetchall()
-    out: dict[str, list[str]] = {}
-    for ticket_id, query in rows:
-        seen = out.setdefault(ticket_id, [])
-        if query not in seen:
-            seen.append(query)
-    return out
+    runs: dict[str, dict[str, list[str]]] = {}
+    for ticket_id, run_id, query in rows:
+        runs.setdefault(ticket_id, {}).setdefault(str(run_id), []).append(query)
+    return {tid: list(by_run.values()) for tid, by_run in runs.items()}
 
 
 def main() -> None:
@@ -157,40 +176,60 @@ def main() -> None:
     print(f"{len(cases)} cases with expected grounding ids, {len(chunks)} citable chunks\n")
 
     # (case_id, expected_key, score, rank, present_in_corpus)
-    harvested = harvest_queries() if args.from_runs else {}
+    harvested = harvest_runs() if args.from_runs else {}
     if args.from_runs:
         have = sum(1 for c in cases if harvested.get(c.id))
-        print(f"scoring against the agent's own queries: {have}/{len(cases)} cases have runs")
-        print("(a case with no runs falls back to its ticket text, and is marked *)\n")
+        runs_total = sum(len(harvested.get(c.id, [])) for c in cases)
+        print(f"scoring against the agent's own queries: {have}/{len(cases)} cases, {runs_total} runs")
+        print("(a case with no runs falls back to its ticket text, and counts as one run)\n")
 
     rows: list[tuple[str, str, float, int, bool]] = []
-    # (case_id, chunk_key, every score that chunk got across the phrasings the
-    # agent has actually produced for that case).
-    per_query: list[tuple[str, str, list[float]]] = []
+    # (case_id, chunk_key, runs_in_which_it_was_retrieved, total_runs,
+    #  best score it reached in a run that missed it)
+    per_run: list[tuple[str, str, int, int, float]] = []
     for case in cases:
-        queries = harvested.get(case.id) or [f"{case.subject}\n{case.body}"]
-        # Best score per chunk across the queries the agent issued: retrieval
-        # only has to surface a chunk once for the run to be able to cite it.
+        runs = harvested.get(case.id) or [[f"{case.subject}\n{case.body}"]]
+
+        # Per run: the union of what that run's searches would return, and the
+        # best score each required chunk reached within that run.
+        hits: dict[str, int] = {}
+        near_miss: dict[str, float] = {}
         best_score: dict[str, float] = {}
         best_rank: dict[str, int] = {}
-        all_scores: dict[str, list[float]] = {}
-        for text in queries:
-            q = embed(text)
-            scored = sorted(
-                ((cosine(q, vec), key) for key, _snip, vec in chunks), reverse=True
-            )
-            for i, (sc, key) in enumerate(scored, start=1):
-                all_scores.setdefault(key, []).append(sc)
-                if sc > best_score.get(key, -1.0):
-                    best_score[key] = sc
-                    best_rank[key] = i
+        for queries in runs:
+            run_returned: set[str] = set()
+            run_best: dict[str, float] = {}
+            for text in queries:
+                q = embed(text)
+                scored = sorted(
+                    ((cosine(q, vec), key) for key, _snip, vec in chunks), reverse=True
+                )
+                for i, (sc, key) in enumerate(scored, start=1):
+                    if sc > run_best.get(key, -1.0):
+                        run_best[key] = sc
+                    if sc > best_score.get(key, -1.0):
+                        best_score[key] = sc
+                        best_rank[key] = i
+                    if sc > args.floor and i <= args.k:
+                        run_returned.add(key)
+            for want in case.outcome.grounding_ids:
+                if want in run_returned:
+                    hits[want] = hits.get(want, 0) + 1
+                else:
+                    # How close this run came — the floor that would have
+                    # saved it.
+                    got = run_best.get(want, 0.0)
+                    near_miss[want] = max(near_miss.get(want, 0.0), got)
+
         for want in case.outcome.grounding_ids:
             if want not in keys:
                 rows.append((case.id, want, 0.0, 0, False))
                 continue
             rows.append((case.id, want, best_score[want], best_rank[want], True))
-            if args.from_runs and len(queries) > 1:
-                per_query.append((case.id, want, all_scores.get(want, [])))
+            if args.from_runs:
+                per_run.append(
+                    (case.id, want, hits.get(want, 0), len(runs), near_miss.get(want, 0.0))
+                )
 
     absent = [(c, w) for c, w, _s, _r, present in rows if not present]
     if absent:
@@ -218,36 +257,32 @@ def main() -> None:
             print(f"  {cid:<16} {want:<24} {score:.4f}  rank {rank:<3} {'; '.join(why)}")
         print()
 
-    if per_query:
-        print("RELIABILITY — the same chunk across the phrasings the agent produced")
+    if per_run:
+        print("RELIABILITY — per RUN, which is what grounding_recall scores")
         print("")
-        print("The numbers above take the BEST score per chunk, which answers 'can")
-        print("the agent ever reach this' — and the answer is yes. The question is")
-        print("whether it reliably does. A chunk whose score straddles the floor")
-        print("depending on wording is a case that fails intermittently, which is")
-        print("exactly how multihop-04 and multihop-10 behave.")
+        print("A run issues one refined query per topic; the question is whether")
+        print("the UNION of that run's searches surfaced each required chunk at")
+        print("floor %.2f and k=%d." % (args.floor, args.k))
         print("")
-        print(f"{'case':<16} {'chunk':<22} {'n':>3} {'min':>7} {'max':>7}  clears")
+        print(f"{'case':<16} {'chunk':<22} {'runs hit':>9}   best miss")
         shaky = []
-        for cid, want, scores in sorted(per_query):
-            if not scores:
+        for cid, want, hit, total, near in sorted(per_run):
+            if hit == total:
+                print(f"{cid:<16} {want:<22} {hit:>4}/{total:<4}")
                 continue
-            clears = sum(1 for sc in scores if sc > args.floor)
-            lo, hi = min(scores), max(scores)
-            flag = "" if clears == len(scores) else "  <- straddles"
-            if clears != len(scores):
-                shaky.append((cid, want, lo, hi, clears, len(scores)))
-            print(
-                f"{cid:<16} {want:<22} {len(scores):>3} {lo:>7.4f} {hi:>7.4f} "
-                f"{clears:>3}/{len(scores)}{flag}"
-            )
+            shaky.append((cid, want, hit, total, near))
+            print(f"{cid:<16} {want:<22} {hit:>4}/{total:<4}  {near:>7.4f}  <- misses")
         print("")
         if shaky:
-            need = max(lo for _c, _w, lo, _h, _cl, _n in shaky)
-            print(f"a floor at or below {need:.4f} would make every one of these reliable.")
-            print("compare that with the escalation headroom below before moving it.")
+            # The floor that would have rescued every missed run: it has to sit
+            # below the best score the chunk reached in each run that missed it.
+            need = min(near for _c, _w, _h, _t, near in shaky if near > 0)
+            print(f"lowest rescue score among missed runs: {need:.4f}")
+            print(f"a floor below that recovers every miss listed here.")
+            print("weigh it against the escalation headroom below: those cases must")
+            print("stay empty-handed, and three of them already clear 0.60 today.")
         else:
-            print("every required chunk clears the floor for every phrasing tried.")
+            print("every required chunk was retrieved in every run measured.")
         print("")
 
     print("floor sweep — share of required chunks returned, by floor and k")
