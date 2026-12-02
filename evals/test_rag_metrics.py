@@ -72,29 +72,46 @@ THRESHOLDS = {
     "contextual_relevancy": 0.6,
 }
 
-# One judge instance shared across metrics (avoids re-auth per test).
-_judge = get_judge()
+# One judge instance shared across metrics (avoids re-auth per test), built on
+# first use rather than at import.
+#
+# This was `_judge = get_judge()` at module level, which raised during
+# COLLECTION when ANTHROPIC_API_KEY was absent — so `pytest -m "not
+# integration"` failed on a module whose tests it had already deselected.
+# pytest imports every module in order to collect it, so an import-time side
+# effect cannot be skipped by a marker, and marking this file `integration`
+# was not enough on its own. It passed locally only because a developer shell
+# has the key; CI is where it showed up.
+_judge = None
+
+
+def _shared_judge():
+    global _judge
+    if _judge is None:
+        _judge = get_judge()
+    return _judge
 
 
 def build_metrics():
     """Fresh metric instances per test case (deepeval metrics hold state)."""
+    judge = _shared_judge()
     return [
         FaithfulnessMetric(
-            threshold=THRESHOLDS["faithfulness"], model=_judge, include_reason=True
+            threshold=THRESHOLDS["faithfulness"], model=judge, include_reason=True
         ),
         ContextualPrecisionMetric(
             threshold=THRESHOLDS["contextual_precision"],
-            model=_judge,
+            model=judge,
             include_reason=True,
         ),
         ContextualRecallMetric(
             threshold=THRESHOLDS["contextual_recall"],
-            model=_judge,
+            model=judge,
             include_reason=True,
         ),
         ContextualRelevancyMetric(
             threshold=THRESHOLDS["contextual_relevancy"],
-            model=_judge,
+            model=judge,
             include_reason=True,
         ),
     ]
