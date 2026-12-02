@@ -6,94 +6,166 @@ on:
   push:
     tags: ["v*"]
   schedule:
-    - cron: "0 7 * * *"   # nightly full suite + judge
+    - cron: "0 7 * * *" # nightly full suite + judge
+
+# A second push to a PR cancels the first: these jobs start a model and make
+# real provider calls, so overlapping runs cost money and tell you nothing.
+concurrency:
+  group: eval-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DATABASE_URL: postgres://postgres:postgres@localhost:5432/triage
 
 jobs:
-  # Fast gate on every PR: agent sub-package typecheck + tests, then the
-  # deterministic eval smoke subset. Each package installs in its own dir.
+  # Unit tests on every PR: no database, no model, no secrets. Forks run this.
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - run: npm ci
+      - name: typecheck the agent
+        working-directory: agent
+        run: npm run typecheck
+      - name: build
+        run: npm run agent:build && npm run mcp:build
+      - run: npm test
+      - run: npm test --workspace agent
+      - run: npm test --workspace rag
+      - run: npm test --workspace @triage/embeddings
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: evals/requirements.txt
+      - name: eval deps
+        working-directory: evals
+        run: pip install -r requirements.txt
+      # Unit tests only. The live-app RAG suite is -m integration and needs
+      # the stack, so it runs in the gate jobs below.
+      - name: eval harness self-tests
+        working-directory: evals
+        run: python -m pytest -q
+
+  # The deterministic gate: 10 cases, nine metrics, no judge. Pinned to Claude
+  # so a PR is scored on the model the project actually ships with, and the
+  # gate is 1.0 — any drop on deterministic metrics is a real regression.
+  #
+  # Skipped without ANTHROPIC_API_KEY so a fork's PR reports a clean skip
+  # rather than a confusing failure.
   smoke:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     services:
       postgres:
         image: pgvector/pgvector:pg16
-        env: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: triage }
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: triage
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s
           --health-timeout 5s --health-retries 10
-    env:
-      DATABASE_URL: postgres://postgres:postgres@localhost:5432/triage
-      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/triage
-      AGENT_DEFAULT_PROVIDER: ollama
-      OLLAMA_MODEL: qwen2.5
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: "20" }
 
-      # --- agent/ sub-package: its own install (legacy peers for OTel), typecheck, tests ---
-      - name: agent install
-        run: npm ci
-      - name: agent typecheck
-        working-directory: agent
-        run: npm run typecheck
-      - name: enable pgcrypto (for the live graph traversal test)
-        run: psql "$TEST_DATABASE_URL" -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto;'
-        env: { PGPASSWORD: postgres }
-      - name: agent tests
-        working-directory: agent
-        run: npm test
+      - name: is a provider key available
+        id: key
+        run: echo "present=${{ secrets.ANTHROPIC_API_KEY != '' }}" >> "$GITHUB_OUTPUT"
 
-      # --- evals/ Python: harness self-tests + deterministic smoke gate ---
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
-      - name: eval deps
+      - name: no provider key, skipping the gate
+        if: steps.key.outputs.present != 'true'
+        run: |
+          echo "::notice::ANTHROPIC_API_KEY is not available to this run" \
+               "(forks do not receive secrets), so the smoke gate is skipped." \
+               "Unit tests still ran."
+
+      - uses: ./.github/actions/triage-stack
+        if: steps.key.outputs.present == 'true'
+        with:
+          database-url: ${{ env.DATABASE_URL }}
+
+      - name: smoke gate
+        if: steps.key.outputs.present == 'true'
         working-directory: evals
-        run: pip install -r requirements.txt
-      - name: eval harness self-tests
-        working-directory: evals
-        run: python -m pytest test_eval.py -q
-      # The smoke gate below triggers real agent runs; it needs the app + Ollama
-      # running and the DB migrated. Left commented until those steps are wired
-      # for your repo (db:migrate, seed, start), so CI stays green meanwhile.
-      # - name: eval smoke gate (deterministic, 10 cases)
-      #   working-directory: evals
-      #   run: cp wiring.example.py wiring.py && python -m run --suite smoke --provider anthropic --min-pass-rate 1.0
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OLLAMA_URL: http://localhost:11434
+          AGENT_APP_URL: http://localhost:3001
+        # --min-pass-rate omitted on purpose: run.py defaults per suite
+        # (smoke 1.0, nightly 0.95), and passing it here is how the two drift
+        # apart.
+        run: python run.py --suite smoke --provider anthropic
 
-  # Full 40 cases + judge metrics, nightly and on release tags.
+      - name: scorecard
+        if: always() && steps.key.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-scorecard
+          path: evals/eval/scorecards/
+          if-no-files-found: warn
+
+      # The app's own log is the only place a provider error or a
+      # loop_guard appears. Without it a red gate means re-running locally to
+      # find out why.
+      - name: app log
+        if: failure() && steps.key.outputs.present == 'true'
+        run: tail -200 /tmp/app.log
+
+  # The full 40 cases plus the judge metric, nightly and on release tags.
+  #
+  # The judge runs on Ollama (evals/judge_client.py reads EVAL_JUDGE_MODEL and
+  # OLLAMA_BASE_URL, defaulting to llama3.1) — NOT on OpenAI. An earlier
+  # version of this file set EVAL_JUDGE_MODEL to gpt-4o-mini with an
+  # OPENAI_API_KEY, which would have sent that name to Ollama and got a 404.
+  # Judge-model separation is still enforced: JudgeConfig.validate() refuses a
+  # judge whose family matches the worker's, and llama against claude is fine.
   nightly:
     if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     services:
       postgres:
         image: pgvector/pgvector:pg16
-        env: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: triage }
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: triage
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s
           --health-timeout 5s --health-retries 10
-    env:
-      DATABASE_URL: postgres://postgres:postgres@localhost:5432/triage
-      AGENT_WORKER_FAMILY: claude
-      EVAL_JUDGE_MODEL: gpt-4o-mini
-      EVAL_JUDGE_FAMILY: gpt
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      GRAPH_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: "20" }
-      - name: agent install
-        run: npm ci
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
-      - name: eval deps
+
+      - uses: ./.github/actions/triage-stack
+        with:
+          database-url: ${{ env.DATABASE_URL }}
+          judge-model: llama3.1
+
+      - name: nightly gate
         working-directory: evals
-        run: pip install -r requirements.txt
-      # Full suite triggers real runs against the API provider — wire the app
-      # start + db:migrate for your repo, then uncomment.
-      # - name: eval nightly (full 40 + judge)
-      #   working-directory: evals
-      #   run: cp wiring.example.py wiring.py && python -m run --suite nightly --provider anthropic --min-pass-rate 0.95 --out scorecards/nightly.json
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OLLAMA_URL: http://localhost:11434
+          OLLAMA_BASE_URL: http://localhost:11434
+          AGENT_APP_URL: http://localhost:3001
+          AGENT_WORKER_FAMILY: claude
+          EVAL_JUDGE_MODEL: llama3.1
+          EVAL_JUDGE_FAMILY: llama
+          GRAPH_ENABLED: "false"
+        run: python run.py --suite nightly --provider anthropic
+
+      - name: scorecard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-scorecard
+          path: evals/eval/scorecards/
+          if-no-files-found: warn
+
+      - name: app log
+        if: failure()
+        run: tail -200 /tmp/app.log
