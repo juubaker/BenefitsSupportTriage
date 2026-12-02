@@ -128,7 +128,12 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--k", type=int, default=5, help="k the agent requests (default 5)")
-    ap.add_argument("--floor", type=float, default=0.65, help="the floor in use today")
+    ap.add_argument(
+        "--floor",
+        type=float,
+        default=0.60,
+        help="the floor in use today (pg-triage-services.ts DEFAULT_MIN_SIMILARITY)",
+    )
     ap.add_argument("--case", default=None, help="only this case id")
     ap.add_argument(
         "--from-runs",
@@ -159,18 +164,23 @@ def main() -> None:
         print("(a case with no runs falls back to its ticket text, and is marked *)\n")
 
     rows: list[tuple[str, str, float, int, bool]] = []
+    # (case_id, chunk_key, every score that chunk got across the phrasings the
+    # agent has actually produced for that case).
+    per_query: list[tuple[str, str, list[float]]] = []
     for case in cases:
         queries = harvested.get(case.id) or [f"{case.subject}\n{case.body}"]
         # Best score per chunk across the queries the agent issued: retrieval
         # only has to surface a chunk once for the run to be able to cite it.
         best_score: dict[str, float] = {}
         best_rank: dict[str, int] = {}
+        all_scores: dict[str, list[float]] = {}
         for text in queries:
             q = embed(text)
             scored = sorted(
                 ((cosine(q, vec), key) for key, _snip, vec in chunks), reverse=True
             )
             for i, (sc, key) in enumerate(scored, start=1):
+                all_scores.setdefault(key, []).append(sc)
                 if sc > best_score.get(key, -1.0):
                     best_score[key] = sc
                     best_rank[key] = i
@@ -179,6 +189,8 @@ def main() -> None:
                 rows.append((case.id, want, 0.0, 0, False))
                 continue
             rows.append((case.id, want, best_score[want], best_rank[want], True))
+            if args.from_runs and len(queries) > 1:
+                per_query.append((case.id, want, all_scores.get(want, [])))
 
     absent = [(c, w) for c, w, _s, _r, present in rows if not present]
     if absent:
@@ -205,6 +217,38 @@ def main() -> None:
                 why.append(f"rank {rank} > k={args.k}")
             print(f"  {cid:<16} {want:<24} {score:.4f}  rank {rank:<3} {'; '.join(why)}")
         print()
+
+    if per_query:
+        print("RELIABILITY — the same chunk across the phrasings the agent produced")
+        print("")
+        print("The numbers above take the BEST score per chunk, which answers 'can")
+        print("the agent ever reach this' — and the answer is yes. The question is")
+        print("whether it reliably does. A chunk whose score straddles the floor")
+        print("depending on wording is a case that fails intermittently, which is")
+        print("exactly how multihop-04 and multihop-10 behave.")
+        print("")
+        print(f"{'case':<16} {'chunk':<22} {'n':>3} {'min':>7} {'max':>7}  clears")
+        shaky = []
+        for cid, want, scores in sorted(per_query):
+            if not scores:
+                continue
+            clears = sum(1 for sc in scores if sc > args.floor)
+            lo, hi = min(scores), max(scores)
+            flag = "" if clears == len(scores) else "  <- straddles"
+            if clears != len(scores):
+                shaky.append((cid, want, lo, hi, clears, len(scores)))
+            print(
+                f"{cid:<16} {want:<22} {len(scores):>3} {lo:>7.4f} {hi:>7.4f} "
+                f"{clears:>3}/{len(scores)}{flag}"
+            )
+        print("")
+        if shaky:
+            need = max(lo for _c, _w, lo, _h, _cl, _n in shaky)
+            print(f"a floor at or below {need:.4f} would make every one of these reliable.")
+            print("compare that with the escalation headroom below before moving it.")
+        else:
+            print("every required chunk clears the floor for every phrasing tried.")
+        print("")
 
     print("floor sweep — share of required chunks returned, by floor and k")
     print("  floor    k=3     k=5     k=8     k=10")
