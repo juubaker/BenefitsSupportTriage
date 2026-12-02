@@ -267,7 +267,23 @@ def persist_results(conn, run_id: str, suite: str, case_id: str, results: list[M
 MIN_PASS_RATE = {"smoke": 1.0, "nightly": 0.95}
 
 
-def build_scorecard(scores: list[CaseScore], suite: str, filtered: bool = False) -> dict:
+# How many runs in a row may fail to start before the suite gives up. One is
+# noise — a single transport blip, which is exactly what run_never_started()
+# was written for. Three in a row is the provider, the key or the app, and
+# every case after it is a dead request: the first CI nightly spent 3.5 minutes
+# and eleven cases discovering the account was out of credit at case 30.
+#
+# Three rather than two because the point is to distinguish a run of bad luck
+# from a wall, and two consecutive blips on a 40-case suite is plausible.
+MAX_CONSECUTIVE_INFRA = 3
+
+
+def build_scorecard(
+    scores: list[CaseScore],
+    suite: str,
+    filtered: bool = False,
+    stopped_early: str | None = None,
+) -> dict:
     total = len(scores)
     passed = sum(1 for s in scores if s.passed)
     by_metric: dict[str, dict[str, int]] = {}
@@ -292,6 +308,10 @@ def build_scorecard(scores: list[CaseScore], suite: str, filtered: bool = False)
         # True when --case narrowed the run: the pass rate is then not
         # comparable to a full suite, and the gate will not pass on it.
         "filtered": filtered,
+        # Set when the suite gave up partway: the remaining cases were never
+        # attempted, so `cases` is smaller than the suite and the rate is not
+        # a suite result. Reported before the pass rate, same as `filtered`.
+        "stopped_early": stopped_early,
         "infrastructure_failures": [
             {"case_id": s.case_id, "run_id": s.run_id, "reason": s.infra_failure}
             for s in scores
@@ -381,6 +401,8 @@ def execute_suite(
     judge_model = deps.judge_cfg.judge_model if (deps.with_judge and deps.judge_cfg) else None
     total = len(cases)
     started = time.monotonic()
+    consecutive_infra = 0
+    stopped_early: str | None = None
 
     for i, case in enumerate(cases, 1):
         if progress:
@@ -421,13 +443,33 @@ def execute_suite(
                 file=sys.stderr,
             )
 
+        # Stop walking into a wall. Each dead case still costs a request, a
+        # database round trip and ~15s, and the verdict at the end is the same
+        # whether it gives up here or at case 40.
+        consecutive_infra = consecutive_infra + 1 if infra else 0
+        if consecutive_infra >= MAX_CONSECUTIVE_INFRA:
+            stopped_early = (
+                f"{consecutive_infra} runs in a row never started, at case {i} of "
+                f"{total} ({case.id}). The suite gave up rather than attempt the "
+                f"remaining {total - i}: this many in a row is the provider, the "
+                "key or the app, not luck, and the server log has the error."
+            )
+            if progress:
+                print(f"\nSTOPPED EARLY: {stopped_early}", file=sys.stderr)
+            break
+
     if progress:
         print(
-            f"done: {sum(1 for s in scores if s.passed)}/{total} in "
+            # len(scores), not total: after an early stop the denominator is
+            # what was attempted, and printing /40 there would read as 29
+            # passes out of a full suite.
+            f"done: {sum(1 for s in scores if s.passed)}/{len(scores)} in "
             f"{(time.monotonic() - started) / 60:.1f}m",
             file=sys.stderr,
         )
-    return build_scorecard(scores, suite.value, filtered=bool(only))
+    return build_scorecard(
+        scores, suite.value, filtered=bool(only), stopped_early=stopped_early
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -501,6 +543,19 @@ def main(argv: list[str] | None = None) -> int:
     # measurement. Reported on its own rather than folded into the rate,
     # because the fix is a re-run or a transport investigation, not a prompt.
     infra = scorecard["infrastructure_failures"]
+    if scorecard.get("stopped_early"):
+        # Before the per-case list: eleven identical reasons describe one
+        # outage, and the useful fact is where it began and that the rest of
+        # the suite was never attempted.
+        print(
+            f"\nGATE FAILED: {scorecard['stopped_early']}\n"
+            f"  {scorecard['cases_passed']}/{scorecard['cases']} attempted cases passed "
+            "before it stopped; that is not a suite result and nothing here is "
+            "comparable to a full run.\n"
+            f"  first dead run: {infra[0]['case_id']}  {infra[0]['run_id']}",
+            file=sys.stderr,
+        )
+        return 1
     if infra:
         print(
             f"\nGATE FAILED: {len(infra)} of {scorecard['cases']} runs never started.\n"
