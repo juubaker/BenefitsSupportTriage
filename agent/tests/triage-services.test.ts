@@ -421,21 +421,40 @@ describe("taxonomy guidance in the tool schema", () => {
     expect(text).toContain("31-day window");
   });
 
-  it("points at the system prompt rather than carrying the policy itself", () => {
-    // The how-many-triages rule used to live here, several hundred words
-    // nested inside triages[] beside the category and priority rubrics. The
-    // model followed it unevenly: multihop-08 split 9 times in 10, and
-    // budget-02 kept filing three triages for a ticket whose last sentence
-    // ranks its own questions — a rule this text stated and the model did not
-    // act on. Run-wide behaviour belongs in the system prompt; a field
-    // description describes the field.
+  it("keeps a short reminder of the splitting rule on the field itself", () => {
+    // Both placements were measured, and each carries a different case.
+    //
+    // The rule started here at several hundred words and budget-02 ignored it.
+    // Moving all of it to SYSTEM_PROMPT fixed budget-02 and took multihop-08
+    // from 9-in-10 to 0-in-5: "two independent asks are two entries" is a
+    // decision made at the moment of filing, and removing it from the field
+    // left nothing at that moment. "Defer to the employee's ranking" is a
+    // stance that must hold while the agent plans, which is the prompt's job.
+    //
+    // So: short here, full there. The length was the original problem; its
+    // presence was not.
     const text = schemaText();
 
-    expect(text).toContain("One entry per benefits area being triaged");
-    expect(text).toContain("see the system prompt");
-    // The policy itself is gone from here.
-    expect(text).not.toContain("INDEPENDENT questions");
-    expect(text).not.toContain("ranks their own questions");
+    expect(text).toContain("One entry per benefits area the ticket asks you to act on");
+    expect(text).toContain("INDEPENDENT questions");
+    expect(text).toContain("CONSEQUENCE of another");
+    expect(text).toContain("ranked their own questions");
+    expect(text).toContain("full rule, with examples, is in the system prompt");
+  });
+
+  it("keeps that reminder short, because the length was the original problem", () => {
+    // Several hundred words of policy nested in triages[], beside the category
+    // and priority rubrics, is what the model followed unevenly. A reminder
+    // that grows back into a second copy of the rule recreates that, and also
+    // gives the two copies room to drift apart.
+    const description = (
+      buildRegistry(services).specs().find((s) => s.name === "triage_ticket")!
+        .inputSchema as {
+        properties: { triages: { description?: string } };
+      }
+    ).properties.triages.description ?? "";
+
+    expect(description.split(/\s+/).length).toBeLessThan(90);
   });
 
   it("states the how-many-triages rule in the system prompt", () => {

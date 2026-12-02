@@ -216,19 +216,31 @@ export const triageSubmissionSchema = z.preprocess(
       .array(triageResultSchema)
       .min(1)
       .max(MAX_TRIAGES_PER_TICKET)
-      // Describes the field, not the policy. The rule for how many entries to
-      // file lives in SYSTEM_PROMPT, where run-wide behaviour belongs.
+      // A short reminder here, the full policy in SYSTEM_PROMPT. Both, because
+      // each placement was measured and each carries a different case.
       //
-      // It was here, and it ran to several hundred words nested inside
-      // triages[] alongside the category and priority rubrics. The model
-      // followed it unevenly: multihop-08 split 9 times in 10 rather than
-      // every time, and budget-02 kept filing three triages for a ticket whose
-      // final sentence ranks its own questions — a rule this text stated and
-      // the model did not act on.
+      // It started here at several hundred words, nested inside triages[]
+      // beside the category and priority rubrics, and budget-02 ignored it:
+      // that ticket's last sentence ranks its own questions and the agent
+      // filed three triages anyway. Moving the whole rule to SYSTEM_PROMPT
+      // fixed budget-02 — and took multihop-08 from 9-in-10 to 0-in-5.
+      //
+      // The split makes sense once measured. "Defer to the employee's
+      // ranking" is a stance that has to be in force while the agent plans,
+      // so it belongs in the prompt. "Two independent asks are two entries"
+      // is a decision made at the moment of filing, which is here. Removing
+      // it from the field left nothing at that moment.
+      //
+      // Deliberately short — around sixty words against the several hundred
+      // it was. The length was the original problem; its presence was not.
       .describe(
-        "One entry per benefits area being triaged — most tickets are one; see " +
-          "the system prompt for when a ticket is two. Each entry carries its own " +
-          "citations, which must support that entry's own category.",
+        "One entry per benefits area the ticket asks you to act on; most tickets " +
+          "are one. Two INDEPENDENT questions in different categories are two " +
+          "entries: prenatal coverage (medical) alongside how short-term disability " +
+          "applies (disability). A question about the CONSEQUENCE of another is one " +
+          "entry. If the employee ranked their own questions, file only the one they " +
+          "flagged. The full rule, with examples, is in the system prompt. Each " +
+          "entry's citations must support that entry's own category.",
       ),
   }),
 );
