@@ -16,6 +16,15 @@ inputs:
   database-url:
     description: Postgres URL for the service container.
     required: true
+  anthropic-api-key:
+    description: >
+      Passed to `npm start`. A composite action does not inherit the calling
+      job's secrets, and setting ANTHROPIC_API_KEY on the gate step alone is
+      not enough: the SERVER decides which providers exist, and without the
+      key it registers ollama only, so preflight refuses --provider anthropic
+      three steps later with nothing wrong on the eval side.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -125,12 +134,25 @@ runs:
         DATABASE_URL: ${{ inputs.database-url }}
         OLLAMA_URL: http://localhost:11434
         NODE_ENV: production
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
       run: |
         npm start > /tmp/app.log 2>&1 &
         for i in $(seq 1 60); do
           if curl -fsS http://localhost:3001/api/health > /dev/null; then
             echo "app up after ${i}s"
-            curl -fsS http://localhost:3001/api/health
+            health=$(curl -fsS http://localhost:3001/api/health)
+            echo "$health"
+            # Health alone is not readiness. The app starts happily with no
+            # provider key and reports ollama only; the gate then dies at
+            # preflight, where the message points at the eval harness rather
+            # than at the step that actually got it wrong.
+            if [ -n "$ANTHROPIC_API_KEY" ] && ! echo "$health" | grep -q anthropic; then
+              echo "::error::the app is up but does not list anthropic as a" \
+                   "provider, despite a key being passed to it. Check the" \
+                   "provider wiring in server/ and the log below."
+              cat /tmp/app.log
+              exit 1
+            fi
             exit 0
           fi
           sleep 1

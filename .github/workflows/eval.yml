@@ -114,6 +114,7 @@ jobs:
         if: steps.key.outputs.present == 'true'
         with:
           database-url: ${{ env.DATABASE_URL }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
 
       - name: smoke gate
         if: steps.key.outputs.present == 'true'
@@ -187,6 +188,7 @@ jobs:
         with:
           database-url: ${{ env.DATABASE_URL }}
           judge-model: llama3.1
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
 
       - name: nightly gate
         working-directory: evals
