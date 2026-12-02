@@ -84,16 +84,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Three states, not two. A fork's PR has no secrets and deserves a clean
+      # skip; this repo's own PR with no secret is a misconfiguration.
+      #
+      # The first version of this step collapsed those two into one and skipped
+      # for both — so with no secret set at all, every smoke run reported a
+      # green check while the gate had never once executed. The first time the
+      # nightly ran by hand it died at preflight on an empty key. A gate that
+      # silently does not run is worse than no gate, so this fails instead.
       - name: is a provider key available
         id: key
-        run: echo "present=${{ secrets.ANTHROPIC_API_KEY != '' }}" >> "$GITHUB_OUTPUT"
-
-      - name: no provider key, skipping the gate
-        if: steps.key.outputs.present != 'true'
+        env:
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
         run: |
-          echo "::notice::ANTHROPIC_API_KEY is not available to this run" \
-               "(forks do not receive secrets), so the smoke gate is skipped." \
-               "Unit tests still ran."
+          present=${{ secrets.ANTHROPIC_API_KEY != '' }}
+          echo "present=$present" >> "$GITHUB_OUTPUT"
+          if [ "$present" = "true" ]; then exit 0; fi
+          if [ "$IS_FORK" = "true" ]; then
+            echo "::notice::ANTHROPIC_API_KEY is not available to a fork's PR," \
+                 "so the smoke gate is skipped. Unit tests still ran."
+            exit 0
+          fi
+          echo "::error::ANTHROPIC_API_KEY is not set for this repository, so" \
+               "the smoke gate cannot run. Add it under Settings -> Secrets and" \
+               "variables -> Actions -> New repository secret."
+          exit 1
 
       - uses: ./.github/actions/triage-stack
         if: steps.key.outputs.present == 'true'
@@ -153,6 +168,20 @@ jobs:
           --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
+
+      # Before two minutes of stack build. run.py's preflight catches this too
+      # — and did, on the first hand-dispatched nightly — but it catches it
+      # after Ollama is installed, 5GB of models are pulled, three migration
+      # sets run and the corpus is ingested. The key is knowable at second one.
+      - name: require a provider key
+        run: |
+          if [ "${{ secrets.ANTHROPIC_API_KEY != '' }}" != "true" ]; then
+            echo "::error::ANTHROPIC_API_KEY is not set for this repository." \
+                 "The nightly scores 40 cases against Claude and cannot run" \
+                 "without it. Add it under Settings -> Secrets and variables" \
+                 "-> Actions -> New repository secret."
+            exit 1
+          fi
 
       - uses: ./.github/actions/triage-stack
         with:
