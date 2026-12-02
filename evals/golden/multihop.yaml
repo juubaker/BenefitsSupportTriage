@@ -139,6 +139,38 @@ cases:
     bucket: multihop
     subject: "Adoption — add child and leave"
     body: "We're adopting. How do I add the child to coverage and what parental leave applies?"
+    # THE ONE KNOWN MISS. The label is right — adding a child to coverage and
+    # what parental leave applies are two independent asks in two categories,
+    # and disability is where this taxonomy puts income replacement during
+    # leave. The agent files enrollment alone.
+    #
+    # What is actually known, after fifteen model runs chasing it:
+    #
+    #   under-split 0/5 with the splitting rule only in SYSTEM_PROMPT
+    #   under-split 0/5 with a short reminder restored to the tool schema
+    #   under-split 0/5 with the policy floor put back to 0.60
+    #
+    # Three code states, same result, so the cause is not placement and not
+    # the floor. Priority is correct every time; only the second triage is
+    # missing.
+    #
+    # What is NOT known, and was my error: the "splits 5/5" baseline I chased
+    # a regression against was measured BEFORE this case was relabelled to two
+    # categories. Passing 5/5 then meant it filed ONE triage against a
+    # one-category label — the opposite of what I read it as. So there may
+    # never have been a regression; this case may simply never have split
+    # reliably, with one nightly and one 4/5 measurement as the outliers.
+    #
+    # Resolving it properly means a bisect with the LABEL HELD CONSTANT, one
+    # variable per measurement, five runs each. That is the control I failed
+    # to hold.
+    #
+    # Deliberately NOT resolved by adding this ticket's shape as an example in
+    # the prompt. That would make the suite 40/40 and the eval weaker, and the
+    # splitting rule already carries three worked examples; needing a fourth
+    # that matches this case exactly would say the behaviour is example-driven
+    # rather than rule-driven, which is worth knowing rather than papering
+    # over.
     outcome: { categories: ["enrollment", "disability"], priority: "high", grounding_ids: ["chunk-qle-12", "chunk-leave-03"] }
     trajectory: { required_tools: ["search_policies", "triage_ticket"], max_steps: 6, min_retrieval_calls: 2 }
 
