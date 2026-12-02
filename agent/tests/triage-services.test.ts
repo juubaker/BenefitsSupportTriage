@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   createPgTriageServices,
+  DEFAULT_MIN_SIMILARITY,
   policyChunkId,
   resolvedTicketId,
   type Queryable,
@@ -564,14 +565,25 @@ describe("the two corpora get separately measured floors", () => {
   const embed = async () => [0.1, 0.2, 0.3];
   const ctx = { runId: "run-1", step: 1 };
 
-  it("uses 0.60 for both corpora by default, measured separately", async () => {
-    // Tickets: evals/ticket_floor.py — every golden case that must escalate
-    // tops out at 0.5779 against that corpus, every multi-hop case is 0.6684
-    // or above, and 0.60 sits in the gap.
-    // Policies: evals/policy_floor.py — at 0.65 only 37 of 43 required chunks
-    // were reachable and one of the misses was rank 1; at 0.60 recall is 100%.
-    // The two values coincide by measurement, not by sharing a constant, so
-    // the query bindings stay distinct and either can move alone.
+  it("binds a separately measured floor per corpus: 0.59 policies, 0.60 tickets", async () => {
+    // Tickets, 0.60: evals/ticket_floor.py — every golden case that must
+    // escalate tops out at 0.5779 against that corpus, every multi-hop case
+    // is 0.6684 or above, and 0.60 sits in the gap.
+    //
+    // Policies, 0.59: evals/policy_floor.py --from-runs, which replays the
+    // queries the agent actually issued, grouped by run. The earlier 0.60
+    // came from scoring each case's required chunks against its TICKET TEXT,
+    // which is not what the agent searches with. Re-measured, exactly one
+    // chunk/case pair ever misses on the floor — multihop-04's chunk-401k-05
+    // at 0.5995, in 3 of 22 runs — and rescuing it needs a floor under that.
+    //
+    // The lower edge is measured too: adversarial-04 at 0.5847 is the
+    // highest-scoring escalation case that currently retrieves nothing, so
+    // 0.59 keeps all seven empty-handed cases empty-handed. No escalation
+    // case changes behaviour between 0.59 and 0.60.
+    //
+    // They no longer coincide, which is the point of binding them separately:
+    // the values were always measured apart and either can move alone.
     const db = recordingDb();
     const services = createPgTriageServices({ db, embed }).forTicket({ ticketId: "T-1" });
 
@@ -579,9 +591,23 @@ describe("the two corpora get separately measured floors", () => {
     await services.findSimilarTickets("my spouse lost her job last week", 3);
 
     expect(db.calls[0].text).toContain("FROM policy_chunks");
-    expect(db.calls[0].params[1]).toBe(0.6);
+    expect(db.calls[0].params[1]).toBe(0.59);
     expect(db.calls[1].text).toContain("FROM resolved_tickets");
     expect(db.calls[1].params[1]).toBe(0.6);
+  });
+
+  it("stays inside the window both edges of which were measured", () => {
+    // Rescuing multihop-04 needs a floor below chunk-401k-05's best missed
+    // score; keeping the escalation cases that retrieve nothing empty-handed
+    // needs one above adversarial-04's top score. The window is 0.015 wide,
+    // which is the real finding: one absolute cosine threshold is doing two
+    // incompatible jobs. A relative component — keep a result within a margin
+    // of the top hit — is the answer, and a larger change than this.
+    const RESCUES_MULTIHOP_04 = 0.5995; // chunk-401k-05, best score in a run that missed it
+    const STARVES_ADVERSARIAL_04 = 0.5847; // its top policy chunk
+
+    expect(DEFAULT_MIN_SIMILARITY).toBeLessThan(RESCUES_MULTIHOP_04);
+    expect(DEFAULT_MIN_SIMILARITY).toBeGreaterThan(STARVES_ADVERSARIAL_04);
   });
 
   it("keeps no escalation case above the ticket floor", () => {

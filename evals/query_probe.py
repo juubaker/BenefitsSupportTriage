@@ -43,7 +43,11 @@ EMBED_MODEL = os.environ.get("OLLAMA_EMBED_MODEL", "nomic-embed-text")
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgres://triage:triage@localhost:5433/triage")
 
 # The floors the agent runs with (agent/src/services/pg-triage-services.ts).
-POLICY_FLOOR = 0.60
+# Policies 0.59, tickets 0.60 — measured separately, and they no longer
+# coincide. Keep these in step with that file: a measurement tool reporting
+# against a threshold the system does not use is worse than no tool.
+POLICY_FLOOR = 0.59
+TICKET_FLOOR = 0.60
 
 
 def embed(text: str) -> list[float]:
@@ -81,7 +85,12 @@ def main() -> None:
     ap.add_argument("query", help="the query to score, as the agent sent it")
     ap.add_argument("--expect", default=None, help="chunk_key that should have come back")
     ap.add_argument("--k", type=int, default=5, help="k the agent requests (default 5)")
-    ap.add_argument("--floor", type=float, default=POLICY_FLOOR, help="similarity floor")
+    ap.add_argument(
+        "--floor",
+        type=float,
+        default=None,
+        help="similarity floor (defaults to the corpus being probed)",
+    )
     ap.add_argument(
         "--tickets",
         action="store_true",
@@ -90,6 +99,8 @@ def main() -> None:
     args = ap.parse_args()
 
     table = "resolved_tickets" if args.tickets else "policy_chunks"
+    if args.floor is None:
+        args.floor = TICKET_FLOOR if args.tickets else POLICY_FLOOR
     chunks = load_chunks(table)
     if not chunks:
         raise SystemExit(f"{table} is empty — run the rag ingest.")

@@ -150,8 +150,8 @@ def main() -> None:
     ap.add_argument(
         "--floor",
         type=float,
-        default=0.60,
-        help="the floor in use today (pg-triage-services.ts DEFAULT_MIN_SIMILARITY)",
+        default=0.59,
+        help="the policy floor in use today (pg-triage-services.ts DEFAULT_MIN_SIMILARITY)",
     )
     ap.add_argument("--case", default=None, help="only this case id")
     ap.add_argument(
