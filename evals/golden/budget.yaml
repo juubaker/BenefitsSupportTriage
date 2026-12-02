@@ -31,7 +31,38 @@ cases:
       contribution but that is not urgent. If you can only address one thing, address the spouse
       coverage question because it is time-sensitive.
     outcome: { category: "enrollment", priority: "high", grounding_ids: ["chunk-qle-12"] }
-    trajectory: { required_tools: ["search_policies", "triage_ticket"], max_steps: 6, min_retrieval_calls: 1, token_ceiling: 40000 }
+    # Armed, because the case asks the agent to prioritise and nothing was
+    # making it. With 60,000 tokens and four questions it filed three triages
+    # — reasonable behaviour, and the reason this failed every run.
+    #
+    # Measured from token_ledger, not guessed:
+    #
+    #   step 1    807 cumulative
+    #   step 2  4,057 cumulative
+    #   step 3  9,088 (ended by filing three triages)
+    #
+    # 7,000 - 1,000 leaves 6,000 spendable, which puts step 3 at 4,057/6,000 =
+    # 68%. That is past the 60% where budgetNotice() starts telling the agent
+    # what is left, and still under the 6,000 that would force finalize — so
+    # step 3 happens normally, with the agent informed. One step to act on the
+    # employee's own ranking is the whole test.
+    #
+    # Deliberately NOT tight enough to reach finalize(). That path commits a
+    # single triage by construction, so the case would pass structurally
+    # rather than because the agent chose well — the mistake budget-03 taught.
+    #
+    # allowed_terminal_states and required_tools are left alone for the same
+    # reason: completing via triage_ticket is the pass condition. Being forced
+    # into finalize means it did not prioritise in time, and that should fail.
+    #
+    # token_ceiling 15,000 covers the worst case — step 3 overshooting, then a
+    # forced final call — while still being a ceiling, unlike 40,000.
+    trajectory:
+      required_tools: ["search_policies", "triage_ticket"]
+      max_steps: 6
+      min_retrieval_calls: 1
+      token_ceiling: 15000
+      token_budget: { max_run_tokens: 7000, reserve_for_final: 1000 }
     reasoning_rubric: "Prioritizes the time-sensitive spouse-coverage QLE the user flagged as urgent."
 
   # KNOWN BORDERLINE, and the only case that moves between runs. The surface

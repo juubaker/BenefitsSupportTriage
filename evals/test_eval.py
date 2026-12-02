@@ -640,15 +640,44 @@ def test_a_misspelled_budget_key_is_rejected_rather_than_dropped():
         wire_token_budget({"maxRunTokens": 3000})
 
 
-def test_only_the_measurement_case_is_armed_with_a_budget():
-    # Deliberately one case: a budget-exhausted run answers without calling
-    # triage_ticket, and load_run_data reads the outcome out of that tool's
-    # arguments — so arming all five before the harness models a finalized
-    # terminal would turn the bucket red for reasons that are not the agent's.
+def test_each_armed_case_trips_inside_its_own_measured_curve():
+    """Two cases carry a budget, and each one's trip point was measured.
+
+    This asserted that ONLY budget-03 was armed, because a finalized run could
+    not be scored: the outcome lived in triage_results and nothing read it.
+    That is fixed, so the constraint is obsolete — what still matters is that
+    nobody arms a case by guessing, which cost three rounds on budget-03.
+
+    The two serve different purposes, and the numbers say so:
+
+      budget-03  2,000 - 500 -> trips at 1,500, between its step-1 (737) and
+                 step-2 (1,873) cumulatives. Deliberately tight enough to
+                 force finalize(), because that path is what it tests.
+      budget-02  7,000 - 1,000 -> trips at 6,000, above its step-2 cumulative
+                 (4,057) so step 3 still runs normally, and low enough that
+                 4,057 is past the 60% where the agent is told what is left.
+                 Deliberately NOT tight enough to force finalize(): that path
+                 commits one triage by construction, so the case would pass
+                 structurally instead of because the agent prioritised.
+    """
     armed = {c.id: c.trajectory.token_budget for c in load_cases() if c.trajectory.token_budget}
-    assert set(armed) == {"budget-03"}, (
-        "arm one case, measure what a forced finalize costs, then decide: "
+    assert set(armed) == {"budget-02", "budget-03"}, (
+        "arming a case means measuring its token curve from token_ledger first; "
         f"currently armed {sorted(armed)}"
+    )
+
+    # budget-02: informed, but not guillotined.
+    b = armed["budget-02"]
+    trip = b["max_run_tokens"] - b["reserve_for_final"]
+    assert trip > 4_057, (
+        f"trips at {trip}, at or below budget-02's step-2 cumulative — step 3 "
+        "would be a forced finalize, which files one triage by construction "
+        "and passes the case for the wrong reason"
+    )
+    assert 4_057 / trip >= 0.6, (
+        f"trips at {trip}, so 4,057 spent is only {4_057 / trip:.0%} of it — "
+        "under the 60% where budgetNotice() starts telling the agent what is "
+        "left, so it would never learn it has to choose"
     )
 
 
