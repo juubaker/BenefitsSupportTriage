@@ -4,6 +4,7 @@ import { AgentHarness, MemoryRunStore } from "../src/harness.js";
 import { ToolRegistry } from "../src/registry.js";
 import { FakeProvider, type ScriptedTurn } from "../src/testing/fake-provider.js";
 import { buildRegistry, SYSTEM_PROMPT, triageResultSchema, triageSubmissionSchema } from "../src/tools.js";
+import { budgetNotice } from "../src/loop.js";
 import type { AgentEvent, TriageRequest } from "../src/types.js";
 
 const TICKET: TriageRequest = {
@@ -930,5 +931,64 @@ describe("two terminal calls in one turn", () => {
     ]);
 
     expect(calls.map((c) => c.name)).toEqual(["search_policies", "triage_ticket"]);
+  });
+});
+
+describe("telling the agent its budget", () => {
+  const budget = { maxRunTokens: 10_000, maxStepInput: 12_000, reserveForFinal: 1_000 };
+  const zero = { inputTokens: 0, outputTokens: 0 };
+
+  it("says nothing while the run has room", () => {
+    // 35 of the 40 golden cases never approach a limit. Changing their prompt
+    // to fix one constrained case would be the wrong trade, so the notice has
+    // to be byte-absent until a run is actually short.
+    expect(budgetNotice(1, 8, zero, budget)).toBe("");
+    expect(budgetNotice(2, 8, { inputTokens: 2_000, outputTokens: 500 }, budget)).toBe("");
+  });
+
+  it("appears once most of the tokens are gone", () => {
+    const notice = budgetNotice(2, 8, { inputTokens: 6_000, outputTokens: 500 }, budget);
+    expect(notice).toContain("BUDGET:");
+    expect(notice).toContain("tokens and 7 steps left");
+    // And it says what to do, not merely that the budget is short — an agent
+    // told only "you are running out" has no action available to it.
+    expect(notice).toContain("flagged as urgent");
+    expect(notice).toContain("rather than starting research you cannot finish");
+  });
+
+  it("appears on steps alone, even with tokens to spare", () => {
+    // A long ticket can exhaust steps on cheap calls; the agent should still
+    // know to commit rather than open a new line of research.
+    expect(budgetNotice(6, 8, zero, budget)).toContain("BUDGET:");
+  });
+
+  it("never promises tokens it does not have", () => {
+    const notice = budgetNotice(8, 8, { inputTokens: 9_500, outputTokens: 400 }, budget);
+    expect(notice).toContain("0 tokens");
+    expect(notice).toContain("1 step left");
+  });
+
+  it("reaches the model, and only when the budget is tight", async () => {
+    const tight = await collect(
+      [
+        { toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+          usage: { inputTokens: 1_500, outputTokens: 200 } },
+        { toolCalls: [{ name: "triage_ticket", input: FINAL }] },
+      ],
+      { tokenBudget: { maxRunTokens: 2_500, reserveForFinal: 500 } },
+    );
+    // Second call: 1,700 spent of 2,000 spendable, so the notice is in.
+    expect(tight.provider.requests.at(-1)!.system).toContain("BUDGET:");
+    // First call saw an untouched prompt.
+    expect(tight.provider.requests[0].system).not.toContain("BUDGET:");
+
+    const roomy = await collect([
+      { toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+        usage: { inputTokens: 1_500, outputTokens: 200 } },
+      { toolCalls: [{ name: "triage_ticket", input: FINAL }] },
+    ]);
+    for (const req of roomy.provider.requests) {
+      expect(req.system).not.toContain("BUDGET:");
+    }
   });
 });

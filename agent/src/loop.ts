@@ -38,6 +38,53 @@ const MAX_VALIDATION_RETRIES = 3;
 const NARRATED_CALL = /\b(triage_ticket|escalate_to_human|search_policies|find_similar_tickets)\s*\(/;
 const DEFAULT_TIMEOUT_MS = 90_000;
 const TEMPERATURE = 0.2;
+
+/**
+ * How much of its budget the run may spend before the agent is told about it.
+ *
+ * Nothing used to tell the model its budget — not the system prompt, not any
+ * step message. So it worked until it was cut off, and both token and step
+ * exhaustion route to finalize(), which commits whatever it has. That makes
+ * "prioritise under constraint" untestable and, worse, unavailable: an agent
+ * that cannot see a constraint cannot spend what is left on the part the
+ * employee said mattered.
+ *
+ * The notice appears only once a run is actually short, so an ordinary run
+ * sees exactly the prompt it saw before. That is deliberate: 35 of the 40
+ * golden cases never approach a limit, and changing their prompt to fix one
+ * case would be the wrong trade.
+ */
+const BUDGET_NOTICE_AT = 0.6;
+
+/**
+ * A line appended to the system prompt once the run is running short.
+ *
+ * Returns "" while there is room, so the prompt is byte-identical to before
+ * for any run that never gets tight.
+ */
+export function budgetNotice(
+  step: number,
+  maxSteps: number,
+  totals: { inputTokens: number; outputTokens: number },
+  budget: TokenBudget,
+): string {
+  const spent = totals.inputTokens + totals.outputTokens;
+  const spendable = Math.max(1, budget.maxRunTokens - budget.reserveForFinal);
+  const tokenFraction = spent / spendable;
+  const stepFraction = (step - 1) / maxSteps;
+  if (Math.max(tokenFraction, stepFraction) < BUDGET_NOTICE_AT) return "";
+
+  const stepsLeft = Math.max(0, maxSteps - step + 1);
+  const tokensLeft = Math.max(0, spendable - spent);
+  return (
+    `\n\nBUDGET: this run has about ${tokensLeft} tokens and ${stepsLeft} ` +
+    `step${stepsLeft === 1 ? "" : "s"} left before it is cut off and whatever you have ` +
+    `is committed. Spend what remains on the part of the ticket that matters most — ` +
+    `what the employee flagged as urgent, or the item with a deadline — and call ` +
+    `triage_ticket for that rather than starting research you cannot finish. A ` +
+    `triage of the one thing that matters beats four half-answers.`
+  );
+}
 /** Deterministic key for loop detection: same tool + semantically identical args. */
 export function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -247,7 +294,7 @@ export async function* runLoop(
     try {
       turn = await provider.chat(
         {
-          system: systemPrompt,
+          system: systemPrompt + budgetNotice(step, maxSteps, totals, budget),
           messages: assembled,
           tools: registry.specs(),
           temperature: TEMPERATURE,
