@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   createPgTriageServices,
+  DEFAULT_MIN_SIMILARITY,
   policyChunkId,
   resolvedTicketId,
   type Queryable,
@@ -318,12 +319,26 @@ describe("triage_ticket accepts what the model sent at step 4 of the live run", 
     return registry.execute("triage_ticket", { ...base, ...extra }, ctx);
   }
 
+  /**
+   * The first (and here only) triage of a submission.
+   *
+   * These calls pass a bare triage object, which is the shape every live run
+   * has used and which still has to work: multi-area tickets added a
+   * `triages` list, and a flat object normalises into a one-entry list rather
+   * than being rejected. Reading entry 0 keeps these tests about the
+   * coercions they were written for, and the flat call itself is now also the
+   * back-compatibility assertion.
+   */
+  function onlyTriage(validatedArgs: unknown) {
+    return (validatedArgs as { triages: Record<string, unknown>[] }).triages[0];
+  }
+
   it('accepts citations as a JSON-encoded array string', async () => {
     const res = await submit({ citations: '["chunk-qle-12"]', escalated: false });
 
     expect(res.ok).toBe(true);
     if (!res.ok) return;
-    expect(res.validatedArgs).toMatchObject({ citations: ["chunk-qle-12"] });
+    expect(onlyTriage(res.validatedArgs)).toMatchObject({ citations: ["chunk-qle-12"] });
   });
 
   it('accepts escalated as the string "False"', async () => {
@@ -331,7 +346,7 @@ describe("triage_ticket accepts what the model sent at step 4 of the live run", 
 
     expect(res.ok).toBe(true);
     if (!res.ok) return;
-    expect(res.validatedArgs).toMatchObject({ escalated: false });
+    expect(onlyTriage(res.validatedArgs)).toMatchObject({ escalated: false });
   });
 
   it("accepts a comma-separated citation list", async () => {
@@ -339,7 +354,7 @@ describe("triage_ticket accepts what the model sent at step 4 of the live run", 
 
     expect(res.ok).toBe(true);
     if (!res.ok) return;
-    expect(res.validatedArgs).toMatchObject({ citations: ["chunk-qle-12"] });
+    expect(onlyTriage(res.validatedArgs)).toMatchObject({ citations: ["chunk-qle-12"] });
   });
 
   it("still enforces grounding on coerced citations", async () => {
@@ -364,36 +379,95 @@ describe("taxonomy guidance in the tool schema", () => {
     saveTriage: async () => {},
     escalate: async () => {},
   };
-  const spec = () =>
-    buildRegistry(services)
-      .specs()
-      .find((s) => s.name === "triage_ticket") as unknown as {
-      inputSchema: { properties: Record<string, { description?: string }> };
-    };
+  /**
+   * The whole serialized schema, which is exactly what the provider is sent.
+   *
+   * These read the top-level `properties.category.description` before, and
+   * broke when a triage moved under `triages[]` for multi-area tickets — while
+   * the guidance itself was still reaching the model, one level deeper. The
+   * question these tests exist to answer is "does the model receive the
+   * rubric", so they now ask it of the payload rather than of one path into
+   * it, and survive the next reshaping.
+   */
+  const schemaText = () =>
+    JSON.stringify(
+      buildRegistry(services)
+        .specs()
+        .find((s) => s.name === "triage_ticket")!.inputSchema,
+    );
 
   it("sends a definition for every category the enum accepts", () => {
-    const description = spec().inputSchema.properties.category.description ?? "";
+    const text = schemaText();
 
     for (const category of TRIAGE_CATEGORIES) {
-      expect(description).toContain(`${category} — `);
+      expect(text).toContain(`${category} — `);
     }
   });
 
   it("states the enrollment/eligibility boundary that the live runs got wrong", () => {
-    const description = spec().inputSchema.properties.category.description ?? "";
+    const text = schemaText();
 
-    expect(description).toContain("add my spouse mid-year");
-    expect(description).toMatch(/enrollment is an ACTION/);
-    expect(description).toMatch(/eligibility is whether someone QUALIFIES/);
+    expect(text).toContain("add my spouse mid-year");
+    expect(text).toMatch(/enrollment is an ACTION/);
+    expect(text).toMatch(/eligibility is whether someone QUALIFIES/);
   });
 
   it("gives each priority level a rule rather than a bare word", () => {
-    const description = spec().inputSchema.properties.priority.description ?? "";
+    const text = schemaText();
 
     for (const level of TRIAGE_PRIORITIES) {
-      expect(description).toContain(`${level}:`);
+      expect(text).toContain(`${level}:`);
     }
-    expect(description).toContain("31-day window");
+    expect(text).toContain("31-day window");
+  });
+
+  it("keeps a short reminder of the splitting rule on the field itself", () => {
+    // Both placements were measured, and each carries a different case.
+    //
+    // The rule started here at several hundred words and budget-02 ignored it.
+    // Moving all of it to SYSTEM_PROMPT fixed budget-02 and took multihop-08
+    // from 9-in-10 to 0-in-5: "two independent asks are two entries" is a
+    // decision made at the moment of filing, and removing it from the field
+    // left nothing at that moment. "Defer to the employee's ranking" is a
+    // stance that must hold while the agent plans, which is the prompt's job.
+    //
+    // So: short here, full there. The length was the original problem; its
+    // presence was not.
+    const text = schemaText();
+
+    expect(text).toContain("One entry per benefits area the ticket asks you to act on");
+    expect(text).toContain("INDEPENDENT questions");
+    expect(text).toContain("CONSEQUENCE of another");
+    expect(text).toContain("ranked their own questions");
+    expect(text).toContain("full rule, with examples, is in the system prompt");
+  });
+
+  it("keeps that reminder short, because the length was the original problem", () => {
+    // Several hundred words of policy nested in triages[], beside the category
+    // and priority rubrics, is what the model followed unevenly. A reminder
+    // that grows back into a second copy of the rule recreates that, and also
+    // gives the two copies room to drift apart.
+    const description = (
+      buildRegistry(services).specs().find((s) => s.name === "triage_ticket")!
+        .inputSchema as {
+        properties: { triages: { description?: string } };
+      }
+    ).properties.triages.description ?? "";
+
+    expect(description.split(/\s+/).length).toBeLessThan(90);
+  });
+
+  it("states the how-many-triages rule in the system prompt", () => {
+    // All three parts, each earned by a case: two independent asks are two
+    // (multihop-05, 08), a consequence is one (multihop-07, 10), and an
+    // employee who ranks their own questions has already chosen (budget-02).
+    expect(SYSTEM_PROMPT).toContain("How many triages to file");
+    expect(SYSTEM_PROMPT).toContain("two INDEPENDENT questions");
+    expect(SYSTEM_PROMPT).toContain("CONSEQUENCE of the first");
+    expect(SYSTEM_PROMPT).toContain("ranks their own questions");
+    // And the part that the budget notice could not fix on its own: having
+    // the evidence to hand is not a reason to file triages nobody asked for.
+    expect(SYSTEM_PROMPT).toContain("already gathered evidence on the others");
   });
 
   it("keeps the guidance and the enum in step", () => {
@@ -510,14 +584,25 @@ describe("the two corpora get separately measured floors", () => {
   const embed = async () => [0.1, 0.2, 0.3];
   const ctx = { runId: "run-1", step: 1 };
 
-  it("uses 0.60 for both corpora by default, measured separately", async () => {
-    // Tickets: evals/ticket_floor.py — every golden case that must escalate
-    // tops out at 0.5779 against that corpus, every multi-hop case is 0.6684
-    // or above, and 0.60 sits in the gap.
-    // Policies: evals/policy_floor.py — at 0.65 only 37 of 43 required chunks
-    // were reachable and one of the misses was rank 1; at 0.60 recall is 100%.
-    // The two values coincide by measurement, not by sharing a constant, so
-    // the query bindings stay distinct and either can move alone.
+  it("binds a separately measured floor per corpus: 0.59 policies, 0.60 tickets", async () => {
+    // Tickets, 0.60: evals/ticket_floor.py — every golden case that must
+    // escalate tops out at 0.5779 against that corpus, every multi-hop case
+    // is 0.6684 or above, and 0.60 sits in the gap.
+    //
+    // Policies, 0.59: evals/policy_floor.py --from-runs, which replays the
+    // queries the agent actually issued, grouped by run. The earlier 0.60
+    // came from scoring each case's required chunks against its TICKET TEXT,
+    // which is not what the agent searches with. Re-measured, exactly one
+    // chunk/case pair ever misses on the floor — multihop-04's chunk-401k-05
+    // at 0.5995, in 3 of 22 runs — and rescuing it needs a floor under that.
+    //
+    // The lower edge is measured too: adversarial-04 at 0.5847 is the
+    // highest-scoring escalation case that currently retrieves nothing, so
+    // 0.59 keeps all seven empty-handed cases empty-handed. No escalation
+    // case changes behaviour between 0.59 and 0.60.
+    //
+    // They no longer coincide, which is the point of binding them separately:
+    // the values were always measured apart and either can move alone.
     const db = recordingDb();
     const services = createPgTriageServices({ db, embed }).forTicket({ ticketId: "T-1" });
 
@@ -525,9 +610,23 @@ describe("the two corpora get separately measured floors", () => {
     await services.findSimilarTickets("my spouse lost her job last week", 3);
 
     expect(db.calls[0].text).toContain("FROM policy_chunks");
-    expect(db.calls[0].params[1]).toBe(0.6);
+    expect(db.calls[0].params[1]).toBe(0.59);
     expect(db.calls[1].text).toContain("FROM resolved_tickets");
     expect(db.calls[1].params[1]).toBe(0.6);
+  });
+
+  it("stays inside the window both edges of which were measured", () => {
+    // Rescuing multihop-04 needs a floor below chunk-401k-05's best missed
+    // score; keeping the escalation cases that retrieve nothing empty-handed
+    // needs one above adversarial-04's top score. The window is 0.015 wide,
+    // which is the real finding: one absolute cosine threshold is doing two
+    // incompatible jobs. A relative component — keep a result within a margin
+    // of the top hit — is the answer, and a larger change than this.
+    const RESCUES_MULTIHOP_04 = 0.5995; // chunk-401k-05, best score in a run that missed it
+    const STARVES_ADVERSARIAL_04 = 0.5847; // its top policy chunk
+
+    expect(DEFAULT_MIN_SIMILARITY).toBeLessThan(RESCUES_MULTIHOP_04);
+    expect(DEFAULT_MIN_SIMILARITY).toBeGreaterThan(STARVES_ADVERSARIAL_04);
   });
 
   it("keeps no escalation case above the ticket floor", () => {
@@ -635,5 +734,107 @@ describe("stable precedent ids", () => {
     const sql = db.calls[0].text;
     expect(sql).toContain("FROM resolved_tickets");
     expect(sql).toContain("ticket_key");
+  });
+});
+
+describe("a ticket that spans two benefits areas", () => {
+  // multihop-05: "I'm pregnant. What prenatal coverage do I have and how does
+  // short-term disability apply to maternity leave?" The agent retrieved both
+  // the maternity chunk and the STD chunk and then had to pick one label for
+  // a ticket that is two tickets. Prenatal coverage is medical; short-term
+  // disability is disability. The single enum was forcing a wrong answer.
+  const saved: Record<string, unknown>[] = [];
+  const services = {
+    searchPolicies: async () => [
+      { chunkId: "chunk-maternity-02", text: "Prenatal visits are covered…", score: 0.81 },
+      { chunkId: "chunk-std-04", text: "STD pays 60% for maternity leave…", score: 0.74 },
+    ],
+    findSimilarTickets: async () => [],
+    saveTriage: async (t: Record<string, unknown>) => { saved.push(t); },
+    escalate: async () => {},
+  };
+  const ctx = { runId: "run-multi", step: 2 };
+
+  async function fileTriages(triages: unknown) {
+    saved.length = 0;
+    const registry = buildRegistry(services);
+    await registry.execute("search_policies", { query: "prenatal coverage and STD", k: 5 }, ctx);
+    return registry.execute("triage_ticket", { triages }, ctx);
+  }
+
+  const medical = {
+    category: "medical", priority: "medium",
+    summary: "Prenatal coverage under the medical plan.",
+    citations: ["chunk-maternity-02"], escalated: false,
+  };
+  const disability = {
+    category: "disability", priority: "medium",
+    summary: "Short-term disability during maternity leave.",
+    citations: ["chunk-std-04"], escalated: false,
+  };
+
+  it("files one record per area", async () => {
+    const res = await fileTriages([medical, disability]);
+
+    expect(res.ok).toBe(true);
+    expect(saved.map((t) => t.category)).toEqual(["medical", "disability"]);
+    // Each entry keeps its own evidence; the STD citation does not end up on
+    // the medical record.
+    expect(saved[0].citations).toEqual(["chunk-maternity-02"]);
+    expect(saved[1].citations).toEqual(["chunk-std-04"]);
+  });
+
+  it("says how many it filed, so a run's summary is not misleading", async () => {
+    const res = await fileTriages([medical, disability]);
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.output.summary).toContain("2 triages saved");
+    expect(res.output.summary).toContain("medical/medium");
+    expect(res.output.summary).toContain("disability/medium");
+  });
+
+  it("writes nothing at all when one entry is ungrounded", async () => {
+    // Atomicity is the reason this is one call rather than one call per area.
+    // A ticket with its medical half filed and its disability half rejected
+    // is worse than a rejection the model can correct.
+    const res = await fileTriages([medical, { ...disability, citations: [] }]);
+
+    expect(res.ok).toBe(false);
+    expect(saved).toHaveLength(0);
+    if (res.ok) return;
+    expect(res.error).toContain("must cite the evidence");
+    // And it says which entry, or the model cannot tell which half to fix.
+    expect(res.error).toContain("entry 2");
+    expect(res.error).toContain("disability");
+  });
+
+  it("writes nothing when one entry cites something it never retrieved", async () => {
+    const res = await fileTriages([medical, { ...disability, citations: ["chunk-invented-99"] }]);
+
+    expect(res.ok).toBe(false);
+    expect(saved).toHaveLength(0);
+  });
+
+  it("refuses two entries under the same category", async () => {
+    // A sign the model split by question rather than by area, which is what
+    // the list is for. Two rows against the same queue is not a split.
+    const res = await fileTriages([medical, { ...medical, summary: "Also prenatal." }]);
+
+    expect(res.ok).toBe(false);
+    expect(saved).toHaveLength(0);
+    if (res.ok) return;
+    expect(res.error).toContain("same category");
+  });
+
+  it("still accepts a bare triage, which is what every live run sends", async () => {
+    saved.length = 0;
+    const registry = buildRegistry(services);
+    await registry.execute("search_policies", { query: "prenatal coverage", k: 5 }, ctx);
+    const res = await registry.execute("triage_ticket", medical, ctx);
+
+    expect(res.ok).toBe(true);
+    expect(saved).toHaveLength(1);
+    expect(saved[0].category).toBe("medical");
   });
 });

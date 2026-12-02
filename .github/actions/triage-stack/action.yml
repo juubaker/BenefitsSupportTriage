@@ -1,0 +1,179 @@
+name: triage stack
+description: >
+  Bring up everything a real agent run needs: built workspaces, Ollama with
+  the embedding model, a migrated and ingested database, and the Express app
+  answering on 3001. Both eval jobs need all of it, so it lives here rather
+  than twice in eval.yml.
+
+inputs:
+  judge-model:
+    description: >
+      Extra Ollama model to pull for the trajectory judge (llama3.1). Only the
+      nightly suite runs the judge; leave empty for the deterministic smoke
+      gate and the 4.7GB pull is skipped.
+    required: false
+    default: ""
+  database-url:
+    description: Postgres URL for the service container.
+    required: true
+  anthropic-api-key:
+    description: >
+      Passed to `npm start`. A composite action does not inherit the calling
+      job's secrets, and setting ANTHROPIC_API_KEY on the gate step alone is
+      not enough: the SERVER decides which providers exist, and without the
+      key it registers ollama only, so preflight refuses --provider anthropic
+      three steps later with nothing wrong on the eval side.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+        cache: npm
+
+    - name: install
+      shell: bash
+      run: npm ci
+
+    # Builds @triage/embeddings then the agent. server/index.js imports the
+    # agent's dist, so the app cannot start without this.
+    - name: build agent and shared packages
+      shell: bash
+      run: npm run agent:build
+
+    # ---- Ollama: embeddings always, judge only for the nightly ----
+    #
+    # Required even when the worker model is Claude: the corpus is embedded at
+    # 768 dimensions with nomic-embed-text, so ingest and every retrieval call
+    # go through Ollama.
+    - name: cache ollama models
+      uses: actions/cache@v4
+      with:
+        path: ~/.ollama/models
+        key: ollama-nomic-embed-text${{ inputs.judge-model && format('-{0}', inputs.judge-model) || '' }}
+
+    - name: install ollama
+      shell: bash
+      run: curl -fsSL https://ollama.com/install.sh | sh
+
+    - name: serve ollama
+      shell: bash
+      run: |
+        # Backgrounded by hand rather than via systemd, which is not running
+        # on the runner.
+        ollama serve > /tmp/ollama.log 2>&1 &
+        for i in $(seq 1 30); do
+          if curl -fsS http://localhost:11434/api/tags > /dev/null; then
+            echo "ollama up after ${i}s"; exit 0
+          fi
+          sleep 1
+        done
+        echo "ollama did not come up:"; cat /tmp/ollama.log; exit 1
+
+    - name: pull models
+      shell: bash
+      run: |
+        ollama pull nomic-embed-text
+        if [ -n "${{ inputs.judge-model }}" ]; then
+          ollama pull "${{ inputs.judge-model }}"
+        fi
+        ollama list
+
+    # ---- database: extensions, three migration sets, corpus ----
+    #
+    # Three because three packages own tables: server/db (app), agent/src/db
+    # (agent_runs, agent_steps, token_ledger, triage_results) and rag/db
+    # (policy_chunks, resolved_tickets). Each has its own drizzle config.
+    - name: extensions
+      shell: bash
+      env:
+        PGPASSWORD: postgres
+        DATABASE_URL: ${{ inputs.database-url }}
+      run: |
+        psql "$DATABASE_URL" -c 'CREATE EXTENSION IF NOT EXISTS vector;'
+        psql "$DATABASE_URL" -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto;'
+
+    - name: migrate
+      shell: bash
+      env:
+        DATABASE_URL: ${{ inputs.database-url }}
+      run: |
+        npm run db:migrate
+        npm --prefix agent run db:migrate
+        npm --prefix rag run db:migrate
+
+    - name: ingest the corpus
+      shell: bash
+      env:
+        DATABASE_URL: ${{ inputs.database-url }}
+        OLLAMA_URL: http://localhost:11434
+      run: npm --prefix rag run ingest
+
+    # 25 and 23 are the corpus sizes every golden case's grounding_ids are
+    # written against. A partial ingest would fail the suite on retrieval and
+    # read as a quality regression, so it is caught here instead.
+    - name: check the corpus landed
+      shell: bash
+      env:
+        PGPASSWORD: postgres
+        DATABASE_URL: ${{ inputs.database-url }}
+      run: |
+        policies=$(psql "$DATABASE_URL" -tAc 'select count(*) from policy_chunks')
+        tickets=$(psql "$DATABASE_URL" -tAc 'select count(*) from resolved_tickets')
+        echo "policy_chunks=$policies resolved_tickets=$tickets"
+        test "$policies" = "25" || { echo "expected 25 policy chunks"; exit 1; }
+        test "$tickets" = "23" || { echo "expected 23 resolved tickets"; exit 1; }
+
+    # ---- the app ----
+    - name: start the app
+      shell: bash
+      env:
+        DATABASE_URL: ${{ inputs.database-url }}
+        OLLAMA_URL: http://localhost:11434
+        NODE_ENV: production
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+      run: |
+        npm start > /tmp/app.log 2>&1 &
+        for i in $(seq 1 60); do
+          if curl -fsS http://localhost:3001/api/health > /dev/null; then
+            echo "app up after ${i}s"
+            health=$(curl -fsS http://localhost:3001/api/health)
+            echo "$health"
+            # Health alone is not readiness. The app starts happily with no
+            # provider key and reports ollama only; the gate then dies at
+            # preflight, where the message points at the eval harness rather
+            # than at the step that actually got it wrong.
+            if [ -n "$ANTHROPIC_API_KEY" ] && ! echo "$health" | grep -q anthropic; then
+              echo "::error::the app is up but does not list anthropic as a" \
+                   "provider, despite a key being passed to it. Check the" \
+                   "provider wiring in server/ and the log below."
+              cat /tmp/app.log
+              exit 1
+            fi
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "app did not come up:"; cat /tmp/app.log; exit 1
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+        cache: pip
+        cache-dependency-path: evals/requirements.txt
+
+    - name: eval deps
+      shell: bash
+      working-directory: evals
+      run: pip install -r requirements.txt
+
+    # wiring.py is gitignored, and its stale port default once cost a whole
+    # suite run. Copying the tracked example every time means CI cannot
+    # inherit that class of drift.
+    - name: wiring
+      shell: bash
+      working-directory: evals
+      run: cp wiring.example.py wiring.py

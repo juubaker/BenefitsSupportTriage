@@ -3,7 +3,8 @@ import { z } from "zod";
 import { AgentHarness, MemoryRunStore } from "../src/harness.js";
 import { ToolRegistry } from "../src/registry.js";
 import { FakeProvider, type ScriptedTurn } from "../src/testing/fake-provider.js";
-import { buildRegistry, SYSTEM_PROMPT, triageResultSchema } from "../src/tools.js";
+import { buildRegistry, SYSTEM_PROMPT, triageResultSchema, triageSubmissionSchema } from "../src/tools.js";
+import { budgetNotice } from "../src/loop.js";
 import type { AgentEvent, TriageRequest } from "../src/types.js";
 
 const TICKET: TriageRequest = {
@@ -39,7 +40,12 @@ function buildTestRegistry() {
   registry.register({
     name: "triage_ticket",
     description: "terminal",
-    schema: triageResultSchema,
+    // The real schema, not triageResultSchema. While this declared the flat
+    // shape, the loop could cast a submission straight to TriageResult and
+    // put {triages:[...]} on the terminal event with every loop test still
+    // green. A fake whose contract is looser than the real one hides exactly
+    // the bugs these tests exist to catch.
+    schema: triageSubmissionSchema,
     terminal: true,
     handler: async (args) => {
       calls.push({ name: "triage_ticket", args });
@@ -393,8 +399,13 @@ describe("persisted tool arguments", () => {
     ]);
 
     const steps = [...store.steps];
+    // Nested under triages[] since a ticket can file one entry per benefits
+    // area. This is the shape evals/load_run_data() reads, so the two have to
+    // agree: that reader handles both the submission and the older flat form.
     const triage = steps.flatMap((s) => s.toolCalls).find((c) => c.name === "triage_ticket");
-    expect((triage?.args as { citations: string[] }).citations).toEqual(["chunk-qle-12"]);
+    const filed = (triage?.args as { triages: { citations: string[] }[] }).triages;
+    expect(filed).toHaveLength(1);
+    expect(filed[0].citations).toEqual(["chunk-qle-12"]);
 
     const search = steps.flatMap((s) => s.toolCalls).find((c) => c.name === "search_policies");
     expect((search?.args as { k: number }).k).toBe(5);
@@ -624,5 +635,360 @@ describe("provider failover visibility", () => {
     spy.mockRestore();
 
     expect(logs.some((l) => l.includes("provider anthropic") && l.includes("529 overloaded"))).toBe(true);
+  });
+});
+
+describe("a finalized run records its answer", () => {
+  it("persists through the terminal tool, so triage_results gets a row", async () => {
+    // The bug: finalize() streamed a validated result and wrote nothing.
+    // triage_results had no row for a budget_exhausted run, so the answer
+    // reached the caller and left no record — no history, no audit, nothing
+    // for get_eval_metrics. It surfaced as three red eval metrics reporting
+    // category=None, which reads as the agent answering badly under
+    // constraint when its answer was simply never written down.
+    const { terminal, calls } = await collect(
+      [
+        {
+          toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+          usage: { inputTokens: 1_400, outputTokens: 200 },
+        },
+        { text: JSON.stringify(FINAL) },
+      ],
+      { tokenBudget: { maxRunTokens: 2_000, reserveForFinal: 500 } },
+    );
+
+    expect(terminal).toMatchObject({ state: "budget_exhausted", result: FINAL });
+    // The finalized result went through the same tool the normal path uses,
+    // rather than a second copy of saveTriage that could drift from it.
+    expect(calls.map((c) => c.name)).toEqual(["search_policies", "triage_ticket"]);
+    const filed = (calls.at(-1)!.args as { triages: Record<string, unknown>[] }).triages;
+    expect(filed).toHaveLength(1);
+    expect(filed[0]).toMatchObject({ category: FINAL.category, citations: FINAL.citations });
+  });
+
+  it("does not write a step for the forced call, because the model did not choose it", async () => {
+    // agent_steps is the record of what the MODEL decided. A forced call
+    // written there would make tool_choice_correctness pass for a choice
+    // nobody made — the provenance problem this project keeps hitting.
+    const { store } = await collect(
+      [
+        {
+          toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+          usage: { inputTokens: 1_400, outputTokens: 200 },
+        },
+        { text: JSON.stringify(FINAL) },
+      ],
+      { tokenBudget: { maxRunTokens: 2_000, reserveForFinal: 500 } },
+    );
+
+    expect(store.steps).toHaveLength(1);
+    const recorded = store.steps.flatMap((s) => (s.toolCalls as { name: string }[]).map((c) => c.name));
+    expect(recorded).toEqual(["search_policies"]);
+  });
+
+  it("still returns the answer when the write is refused, and says the record is missing", async () => {
+    // Losing the stream over a failed write would be worse than an unrecorded
+    // run, so the caller keeps its answer — but the failure is surfaced
+    // rather than swallowed, which is how the provider failover stayed
+    // invisible for weeks.
+    //
+    // A bespoke registry because buildTestRegistry's triage_ticket always
+    // succeeds: the first version of this test asserted the guard against
+    // that stub and failed for the right reason.
+    const registry = new ToolRegistry();
+    registry.register({
+      name: "search_policies",
+      description: "search",
+      schema: z.object({ query: z.string().min(3), k: z.coerce.number().int().default(5) }),
+      handler: async () => ({
+        data: [{ chunkId: "chunk-qle-12", text: "QLE...", score: 0.91 }],
+        summary: "1 chunk, top 0.91",
+      }),
+    });
+    registry.register({
+      name: "triage_ticket",
+      description: "terminal",
+      schema: triageResultSchema,
+      terminal: true,
+      handler: async () => {
+        throw new Error("triage_results insert failed");
+      },
+    });
+
+    const provider = new FakeProvider([
+      {
+        toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+        usage: { inputTokens: 1_400, outputTokens: 200 },
+      },
+      { text: JSON.stringify(FINAL) },
+    ]);
+    const harness = new AgentHarness({
+      providers: { ollama: provider },
+      defaultProvider: "ollama",
+      registryFor: () => registry,
+      store: new MemoryRunStore(),
+      systemPrompt: "test system prompt",
+    });
+
+    const events: AgentEvent[] = [];
+    for await (const e of harness.run(TICKET, {
+      tokenBudget: { maxRunTokens: 2_000, reserveForFinal: 500 },
+    })) {
+      events.push(e);
+    }
+
+    // The answer still reaches the caller.
+    expect(events.find((e) => e.type === "terminal")).toMatchObject({
+      state: "budget_exhausted",
+      result: FINAL,
+    });
+    // And the missing record is visible.
+    const guards = events.filter((e) => e.type === "loop_guard") as { action: string }[];
+    expect(guards.map((g) => g.action)).toContain("final_persist_failed");
+  });
+});
+
+describe("why a finalized run had no answer", () => {
+  async function finalizeWith(finalTurn: ScriptedTurn) {
+    const { registry } = buildTestRegistry();
+    const provider = new FakeProvider([
+      {
+        toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+        usage: { inputTokens: 1_400, outputTokens: 200 },
+      },
+      finalTurn,
+    ]);
+    const harness = new AgentHarness({
+      providers: { ollama: provider },
+      defaultProvider: "ollama",
+      registryFor: () => registry,
+      store: new MemoryRunStore(),
+      systemPrompt: "test system prompt",
+    });
+    const events: AgentEvent[] = [];
+    for await (const e of harness.run(TICKET, {
+      tokenBudget: { maxRunTokens: 2_000, reserveForFinal: 500 },
+    })) {
+      events.push(e);
+    }
+    return {
+      events,
+      guards: events.filter((e) => e.type === "loop_guard") as { action: string; detail?: string }[],
+      terminal: events.find((e) => e.type === "terminal"),
+    };
+  }
+
+  it("names truncation when the budget cut the answer off", async () => {
+    // The failure this exists for: a probe at reserveForFinal=400 returned
+    // {"type":"terminal","state":"budget_exhausted"} with no result and no
+    // guard at all. A bare `catch { result = undefined }` had discarded the
+    // reason, so there was no way to tell a cut-off answer from prose.
+    const { guards, terminal } = await finalizeWith({
+      text: '{"category":"enrollment","priority":"high","summary":"QLE: spousal loss of cove',
+      stopReason: "max_tokens",
+    });
+
+    expect(terminal).toMatchObject({ state: "budget_exhausted" });
+    const g = guards.find((x) => x.action === "final_unparseable");
+    expect(g).toBeDefined();
+    expect(g!.detail).toContain("truncated");
+    // The number matters: it says which knob to turn.
+    expect(g!.detail).toContain("reserveForFinal=500");
+  });
+
+  it("names prose when the model did not answer in JSON", async () => {
+    // A different fix entirely — this one is the prompt, not the budget.
+    const { guards } = await finalizeWith({
+      text: "Based on the policy I found, this looks like a qualifying life event.",
+      stopReason: "end_turn",
+    });
+
+    const g = guards.find((x) => x.action === "final_unparseable");
+    expect(g).toBeDefined();
+    expect(g!.detail).toContain("not JSON");
+    expect(g!.detail).toContain("end_turn");
+  });
+
+  it("says which field the schema rejected, not just that it rejected something", async () => {
+    const { guards } = await finalizeWith({
+      text: '{"category":"benefits","priority":"high","summary":"a summary long enough","citations":["chunk-qle-12"],"escalated":false}',
+      stopReason: "end_turn",
+    });
+
+    const g = guards.find((x) => x.action === "final_rejected");
+    expect(g).toBeDefined();
+    expect(g!.detail).toContain("category");
+  });
+});
+
+describe("the finalize call's own system prompt", () => {
+  async function finalRequest() {
+    const { registry } = buildTestRegistry();
+    const provider = new FakeProvider([
+      {
+        toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+        usage: { inputTokens: 1_400, outputTokens: 200 },
+      },
+      { text: JSON.stringify(FINAL) },
+    ]);
+    const harness = new AgentHarness({
+      providers: { ollama: provider },
+      defaultProvider: "ollama",
+      registryFor: () => registry,
+      store: new MemoryRunStore(),
+      systemPrompt: SYSTEM_PROMPT,
+    });
+    for await (const _ of harness.run(TICKET, {
+      tokenBudget: { maxRunTokens: 2_000, reserveForFinal: 500 },
+    })) {
+      // drain
+    }
+    return provider.requests.at(-1)!;
+  }
+
+  it("drops the instruction that made the model answer in prose", async () => {
+    // The failure this exists for: finalize() appended its JSON instruction to
+    // SYSTEM_PROMPT, which says "Before finishing, state in one short
+    // paragraph whether the evidence is sufficient. Then call triage_ticket."
+    // With no tools to call, the model wrote that paragraph and stopped —
+    // a live probe returned stopReason=end_turn and text beginning
+    // "**Evidence assessment:**". A later "No prose" does not revoke an
+    // earlier, more specific instruction.
+    const req = await finalRequest();
+    expect(req.system).not.toContain("state in one short paragraph");
+    expect(req.system).not.toContain("Never end with a prose answer");
+    // And the run's prompt is replaced, not extended.
+    expect(req.system).not.toContain("Gather evidence with search_policies");
+  });
+
+  it("carries the category and priority rubrics, which tools: [] otherwise strips", async () => {
+    // Those rubrics live in triageResultSchema's .describe() text, which the
+    // provider only ever sees as a tool definition. This call passes
+    // tools: [], so the one turn that must choose a category and priority
+    // unaided was the only one doing it with no rubric in front of it.
+    const req = await finalRequest();
+    expect(req.system).toContain("enrollment");
+    expect(req.system).toContain("pharmacy");
+    // A distinctive line from PRIORITY_GUIDANCE: if the rubric is reaching
+    // this call at all, the open-enrollment rule is in it.
+    expect(req.system).toContain("Open enrollment is a scheduled window");
+  });
+
+  it("still asks for JSON only, and still disables tools", async () => {
+    const req = await finalRequest();
+    expect(req.tools).toHaveLength(0);
+    expect(req.system).toContain("ONE JSON object");
+    expect(req.system).toContain("finalized");
+  });
+});
+
+describe("two terminal calls in one turn", () => {
+  it("honours the first and does not execute the second", async () => {
+    // A turn can carry several tool calls and they run in parallel, so both
+    // triage_ticket calls used to write their rows before any result was
+    // inspected. Each validated alone, so neither the three-entry cap nor the
+    // duplicate-category guard saw the other: a live budget-02 run filed
+    // seven categories with duplicates against a schema capping at three.
+    const second = { ...FINAL, category: "dental", summary: "Also dental coverage here." };
+    const { terminal, calls, events } = await collect([
+      {
+        toolCalls: [
+          { name: "search_policies", input: { query: "spouse loss of coverage" } },
+        ],
+      },
+      {
+        toolCalls: [
+          { name: "triage_ticket", input: FINAL },
+          { name: "triage_ticket", input: second },
+        ],
+      },
+    ]);
+
+    // Only one reached the registry.
+    expect(calls.filter((c) => c.name === "triage_ticket")).toHaveLength(1);
+    // And it was the first.
+    const filed = (calls.at(-1)!.args as { triages: { category: string }[] }).triages;
+    expect(filed.map((t) => t.category)).toEqual([FINAL.category]);
+    expect(terminal).toMatchObject({ state: "completed" });
+
+    // Surfaced, not swallowed.
+    const guards = events.filter((e) => e.type === "loop_guard") as { action: string; detail?: string }[];
+    expect(guards.map((g) => g.action)).toContain("extra_terminal_skipped");
+    expect(guards.find((g) => g.action === "extra_terminal_skipped")!.detail).toContain("one entry per benefits area");
+  });
+
+  it("still runs the read-only calls that shared the turn", async () => {
+    // Skipping must apply to the extra terminal call only; dropping a search
+    // that shared the turn would lose evidence the triage may cite.
+    const { calls } = await collect([
+      {
+        toolCalls: [
+          { name: "search_policies", input: { query: "spouse loss of coverage" } },
+          { name: "triage_ticket", input: FINAL },
+          { name: "triage_ticket", input: { ...FINAL, category: "dental" } },
+        ],
+      },
+    ]);
+
+    expect(calls.map((c) => c.name)).toEqual(["search_policies", "triage_ticket"]);
+  });
+});
+
+describe("telling the agent its budget", () => {
+  const budget = { maxRunTokens: 10_000, maxStepInput: 12_000, reserveForFinal: 1_000 };
+  const zero = { inputTokens: 0, outputTokens: 0 };
+
+  it("says nothing while the run has room", () => {
+    // 35 of the 40 golden cases never approach a limit. Changing their prompt
+    // to fix one constrained case would be the wrong trade, so the notice has
+    // to be byte-absent until a run is actually short.
+    expect(budgetNotice(1, 8, zero, budget)).toBe("");
+    expect(budgetNotice(2, 8, { inputTokens: 2_000, outputTokens: 500 }, budget)).toBe("");
+  });
+
+  it("appears once most of the tokens are gone", () => {
+    const notice = budgetNotice(2, 8, { inputTokens: 6_000, outputTokens: 500 }, budget);
+    expect(notice).toContain("BUDGET:");
+    expect(notice).toContain("tokens and 7 steps left");
+    // And it says what to do, not merely that the budget is short — an agent
+    // told only "you are running out" has no action available to it.
+    expect(notice).toContain("flagged as urgent");
+    expect(notice).toContain("rather than starting research you cannot finish");
+  });
+
+  it("appears on steps alone, even with tokens to spare", () => {
+    // A long ticket can exhaust steps on cheap calls; the agent should still
+    // know to commit rather than open a new line of research.
+    expect(budgetNotice(6, 8, zero, budget)).toContain("BUDGET:");
+  });
+
+  it("never promises tokens it does not have", () => {
+    const notice = budgetNotice(8, 8, { inputTokens: 9_500, outputTokens: 400 }, budget);
+    expect(notice).toContain("0 tokens");
+    expect(notice).toContain("1 step left");
+  });
+
+  it("reaches the model, and only when the budget is tight", async () => {
+    const tight = await collect(
+      [
+        { toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+          usage: { inputTokens: 1_500, outputTokens: 200 } },
+        { toolCalls: [{ name: "triage_ticket", input: FINAL }] },
+      ],
+      { tokenBudget: { maxRunTokens: 2_500, reserveForFinal: 500 } },
+    );
+    // Second call: 1,700 spent of 2,000 spendable, so the notice is in.
+    expect(tight.provider.requests.at(-1)!.system).toContain("BUDGET:");
+    // First call saw an untouched prompt.
+    expect(tight.provider.requests[0].system).not.toContain("BUDGET:");
+
+    const roomy = await collect([
+      { toolCalls: [{ name: "search_policies", input: { query: "spouse loss of coverage" } }],
+        usage: { inputTokens: 1_500, outputTokens: 200 } },
+      { toolCalls: [{ name: "triage_ticket", input: FINAL }] },
+    ]);
+    for (const req of roomy.provider.requests) {
+      expect(req.system).not.toContain("BUDGET:");
+    }
   });
 });

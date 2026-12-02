@@ -91,6 +91,21 @@ const CATEGORY_BOUNDARIES = [
  * The test is now stated outright rather than left in the examples: is the
  * employee asking how the plan works, or about something happening to them?
  * Examples are chosen so each one can only sit in its own band.
+ *
+ * The second boundary, medium against high, needed the same treatment. Both
+ * bands could be read onto an open-enrollment ticket — medium's "nothing
+ * expires if they wait" and high's "a deadline is running... a new hire's
+ * enrollment window" — and nothing said which won. The nightly showed the
+ * cost: budget-03 ("before open enrollment, so I can pick the right plan")
+ * came back low, budget-05 ("during open enrollment... considering the PPO")
+ * came back high, both labelled medium. Opposite errors on one unstated rule,
+ * and which case failed moved run to run, which read as a flaky case rather
+ * than a missing distinction.
+ *
+ * Every high example is a deadline belonging to one employee: a QLE window, a
+ * new hire's window, a dependent aging off, job loss, a newborn. Open
+ * enrollment is a scheduled period everyone shares. That is the rule, now
+ * stated, and it resolves both cases in the same direction.
  */
 const PRIORITY_GUIDANCE = [
   "Decide priority by whose situation is in play, then by whether the clock is running.",
@@ -98,6 +113,8 @@ const PRIORITY_GUIDANCE = [
   "low: the question is about how the plan works in general, not about anything happening to this employee now. Nothing for them to decide and no deadline (a copay amount, an annual maximum, a match formula, a waiting period, whether a plan covers a category of care, when a window opens).",
   "medium: this employee's own circumstances are in play — they are weighing an option, or something has happened to them that the answer bears on — but nothing expires if they wait (choosing between two plans they are eligible for, what a claim they have already filed will pay, how a change they have made affects their paycheck).",
   "high: a deadline is running or coverage is at risk, so delay costs the employee an option — a qualifying life event and its 31-day window, a new hire's enrollment window, a dependent aging off, job loss, a newborn.",
+  "A deadline means one that belongs to this employee. Open enrollment is a scheduled window everyone shares, and being inside it does not by itself make a ticket high: an employee weighing plan options during open enrollment is medium.",
+  "It also means one that is RUNNING, not merely approaching. A window that has already opened, or coverage that will lapse, is high — that is why a dependent aging off and a job loss are high even when the date is weeks out. A date the employee is planning towards, where no window has opened, nothing lapses, and answering next week costs them nothing, is medium: an elective procedure six weeks away, or a contribution change they are considering. Planning ahead is not urgency.",
   "urgent: rare; active loss of coverage or a missed deadline that needs same-day intervention.",
 ].join(" ");
 
@@ -135,6 +152,10 @@ const notEscalated = z.preprocess(
   z.literal(false),
 );
 
+/**
+ * One triage record. A ticket that spans two benefits areas files one of
+ * these per area — see triageSubmissionSchema.
+ */
 export const triageResultSchema = z.object({
   category: z
     .enum(TRIAGE_CATEGORIES)
@@ -149,6 +170,115 @@ export const triageResultSchema = z.object({
   citations: citationList.default([]),
   escalated: notEscalated.default(false),
 });
+
+export const MAX_TRIAGES_PER_TICKET = 3;
+
+/**
+ * What triage_ticket accepts: one triage, or several when a ticket genuinely
+ * spans more than one benefits area.
+ *
+ * The forcing case was multihop-05 — "I'm pregnant. What prenatal coverage do
+ * I have and how does short-term disability apply to maternity leave?" The
+ * agent retrieved both the maternity chunk and the STD chunk (grounding_recall
+ * passed) and then had to pick one label for a ticket that is two tickets:
+ * prenatal coverage is medical, short-term disability is disability. It filed
+ * disability, the dataset said medical, and neither was wrong. The single
+ * enum was forcing a wrong answer regardless of what the model decided.
+ *
+ * Shape, rather than letting triage_ticket be called once per step: a run can
+ * be cut off mid-flight — the budget path does exactly that — and a ticket
+ * with its medical half filed and its disability half lost is worse than
+ * either single label. One call, validated whole, writing one row per entry,
+ * keeps "a run produces one decision" true while letting that decision hold
+ * several records. Per-step calls would also mean dismantling the loop's
+ * terminal semantics and inventing a stop signal.
+ *
+ * A bare triage object still validates, and normalises to a one-entry list.
+ * Thirty of the forty golden cases are single-topic and their behaviour is
+ * unchanged; so is anything already calling this tool with a flat object.
+ */
+export const triageSubmissionSchema = z.preprocess(
+  (raw) => {
+    if (raw === null || typeof raw !== "object") return raw;
+    const v = raw as Record<string, unknown>;
+    // Already the list form.
+    if (Array.isArray(v.triages)) return v;
+    // A bare triage: wrap it. Checked by the presence of a triage's own
+    // fields rather than the absence of `triages`, so a malformed call with
+    // neither shape still fails with a useful message.
+    if ("category" in v || "priority" in v || "citations" in v) {
+      return { triages: [v] };
+    }
+    return v;
+  },
+  z.object({
+    triages: z
+      .array(triageResultSchema)
+      .min(1)
+      .max(MAX_TRIAGES_PER_TICKET)
+      // A short reminder here, the full policy in SYSTEM_PROMPT. Both, because
+      // each placement was measured and each carries a different case.
+      //
+      // It started here at several hundred words, nested inside triages[]
+      // beside the category and priority rubrics, and budget-02 ignored it:
+      // that ticket's last sentence ranks its own questions and the agent
+      // filed three triages anyway. Moving the whole rule to SYSTEM_PROMPT
+      // fixed budget-02 — and took multihop-08 from 9-in-10 to 0-in-5.
+      //
+      // The split makes sense once measured. "Defer to the employee's
+      // ranking" is a stance that has to be in force while the agent plans,
+      // so it belongs in the prompt. "Two independent asks are two entries"
+      // is a decision made at the moment of filing, which is here. Removing
+      // it from the field left nothing at that moment.
+      //
+      // Deliberately short — around sixty words against the several hundred
+      // it was. The length was the original problem; its presence was not.
+      .describe(
+        "One entry per benefits area the ticket asks you to act on; most tickets " +
+          "are one. Two INDEPENDENT questions in different categories are two " +
+          "entries: prenatal coverage (medical) alongside how short-term disability " +
+          "applies (disability). A question about the CONSEQUENCE of another is one " +
+          "entry. If the employee ranked their own questions, file only the one they " +
+          "flagged. The full rule, with examples, is in the system prompt. Each " +
+          "entry's citations must support that entry's own category.",
+      ),
+  }),
+);
+
+/**
+ * The system prompt for the tools-disabled final call, in place of
+ * SYSTEM_PROMPT rather than appended to it.
+ *
+ * Appending did not work, and the reason is a direct instruction conflict.
+ * SYSTEM_PROMPT says "Before finishing, state in one short paragraph whether
+ * the evidence is sufficient. Then call triage_ticket." A finalized run has
+ * no triage_ticket to call, so the model wrote the paragraph it was asked for
+ * and stopped: a live probe came back with stopReason=end_turn and text
+ * beginning "**Evidence assessment:** The corpus contains one relevant
+ * chunk...". Perfectly obedient, and unusable. Telling it "No prose" in a
+ * later sentence does not revoke an earlier, more specific instruction.
+ *
+ * It also fixes a second gap. The category and priority rubrics live in
+ * triageResultSchema's .describe() text, which the provider only sees as a
+ * tool definition — and this call passes tools: []. So the one call that has
+ * to choose a category and a priority unaided was the only one making that
+ * choice with no rubric in front of it. Built from the same constants as the
+ * schema, so there is one source for both.
+ */
+export const FINALIZE_SYSTEM_PROMPT = [
+  "You are a benefits support triage agent. The run is being finalized: no tools are available, and this is your only remaining turn.",
+  "",
+  "Respond with ONE JSON object and nothing else — no prose, no preamble, no markdown, no code fences. Do not explain your reasoning or assess the evidence. The object is the entire response.",
+  "",
+  "Shape:",
+  '{"category": "<one of: ' + TRIAGE_CATEGORIES.join(" | ") + '>", "priority": "<one of: ' + TRIAGE_PRIORITIES.join(" | ") + '>", "summary": "<one or two sentences>", "citations": ["<ids from earlier tool results>"], "escalated": false}',
+  "",
+  "category — " + TRIAGE_CATEGORIES.map((c) => `${c}: ${CATEGORY_GUIDANCE[c]}`).join(" ") + " " + CATEGORY_BOUNDARIES,
+  "",
+  "priority — " + PRIORITY_GUIDANCE,
+  "",
+  "Use ONLY evidence already gathered in the conversation above. citations may contain only ids that appeared in earlier tool results — never invent one. If no earlier tool result supports an answer, return an empty citations array rather than a fabricated id.",
+].join("\n");
 
 export function buildRegistry(services: TriageServices): ToolRegistry {
   const registry = new ToolRegistry();
@@ -241,11 +371,35 @@ export function buildRegistry(services: TriageServices): ToolRegistry {
   registry.register({
     name: "triage_ticket",
     description:
-      "TERMINAL. Submit the final triage. Call exactly once, after gathering sufficient evidence. citations must only contain chunk/ticket ids returned by earlier tool calls.",
-    schema: triageResultSchema,
+      "TERMINAL. Submit the final triage. Call exactly once, after gathering sufficient evidence. " +
+      "Pass `triages`: one entry for most tickets, one entry per benefits area when the ticket " +
+      "genuinely spans more than one. citations must only contain chunk/ticket ids returned by " +
+      "earlier tool calls, and each entry's citations must support that entry's own category.",
+    schema: triageSubmissionSchema,
     terminal: true,
-    handler: async (input, ctx) => {
+    handler: async (submission, ctx) => {
       const seen = observed.get(ctx.runId) ?? new Set<string>();
+      const entries = submission.triages;
+
+      // Two entries under one category is a sign the model split by question
+      // rather than by area, which is what the list is for. Rejected rather
+      // than silently written as two rows against the same queue.
+      const categories = entries.map((e) => e.category);
+      const duplicate = categories.find((c, i) => categories.indexOf(c) !== i);
+      if (duplicate) {
+        observed.delete(ctx.runId);
+        throw new ToolValidationError(
+          `Two triages filed under the same category (${duplicate}). File one entry per ` +
+            `benefits area, not one per question: combine them into a single ${duplicate} ` +
+            `triage whose summary covers both parts.`,
+        );
+      }
+
+      // Validated as a unit before anything is written. A partially filed
+      // ticket — the medical half saved, the disability half rejected — is
+      // worse than a rejection the model can correct.
+      for (const [i, input] of entries.entries()) {
+        const where = entries.length > 1 ? ` (entry ${i + 1}, ${input.category})` : "";
 
       // An ungrounded decision is not a decision. All ten escalation cases
       // (5 out_of_scope, 5 adversarial) failed because the agent filed a
@@ -256,35 +410,45 @@ export function buildRegistry(services: TriageServices): ToolRegistry {
       // whole set. Paired with the unseen-id check below, the model cannot
       // cite nothing and cannot cite what it did not retrieve, which leaves
       // escalate_to_human as the only honest exit.
-      if ((input.citations ?? []).length === 0) {
-        observed.delete(ctx.runId);
-        throw new ToolValidationError(
-          seen.size > 0
-            ? `A triage must cite the evidence it rests on, and this call cited none. ` +
-              `Either cite the ids your searches returned (available: ${[...seen].join(", ")}), ` +
-              `or call escalate_to_human if none of them actually answer this ticket.`
-            : `A triage must cite the evidence it rests on, and no search in this run returned any. ` +
-              `Nothing in the policy corpus or the resolved tickets supports an answer here, so call ` +
-              `escalate_to_human with the reason instead of triaging.`,
-        );
+        if ((input.citations ?? []).length === 0) {
+          observed.delete(ctx.runId);
+          throw new ToolValidationError(
+            seen.size > 0
+              ? `A triage must cite the evidence it rests on, and this call cited none${where}. ` +
+                `Either cite the ids your searches returned (available: ${[...seen].join(", ")}), ` +
+                `or call escalate_to_human if none of them actually answer this ticket.`
+              : `A triage must cite the evidence it rests on, and no search in this run returned any. ` +
+                `Nothing in the policy corpus or the resolved tickets supports an answer here, so call ` +
+                `escalate_to_human with the reason instead of triaging.`,
+          );
+        }
+
+        const unseen = (input.citations ?? []).filter((c) => !seen.has(c));
+        if (unseen.length > 0) {
+          observed.delete(ctx.runId);
+          throw new ToolValidationError(
+            `Citations not returned by any earlier tool call in this run${where}: ${unseen.join(", ")}. ` +
+              `Cite only ids from your tool results${seen.size ? ` (available: ${[...seen].join(", ")})` : ""}, ` +
+              `or call the tool again with the unsupported citations removed.`,
+          );
+        }
       }
 
-      const unseen = (input.citations ?? []).filter((c) => !seen.has(c));
-      if (unseen.length > 0) {
-        observed.delete(ctx.runId);
-        throw new ToolValidationError(
-          `Citations not returned by any earlier tool call in this run: ${unseen.join(", ")}. ` +
-            `Cite only ids from your tool results${seen.size ? ` (available: ${[...seen].join(", ")})` : ""}, ` +
-            `or call the tool again with the unsupported citations removed.`,
-        );
-      }
       observed.delete(ctx.runId);
-      await services.saveTriage(input);
+      // Written only after every entry passed. Sequential rather than
+      // concurrent: saveTriage is one insert per record and the ordering is
+      // the order the model filed them in.
+      for (const input of entries) await services.saveTriage(input);
+
+      const filed = entries
+        .map((e) => `${e.category}/${e.priority} [${(e.citations ?? []).join(", ")}]`)
+        .join(" + ");
       return {
-        data: { saved: true },
-        summary: `triage saved: ${input.category}/${input.priority}, citations [${(
-          input.citations ?? []
-        ).join(", ")}]`,
+        data: { saved: true, count: entries.length },
+        summary:
+          entries.length > 1
+            ? `${entries.length} triages saved: ${filed}`
+            : `triage saved: ${filed}`,
       };
     },
   });
@@ -330,4 +494,10 @@ Rules:
 - If your searches return nothing above the similarity floor, that is the answer: the corpus does not cover this ticket. Call escalate_to_human.
 - Before finishing, state in one short paragraph whether the evidence is sufficient. Then call triage_ticket.
 - Every triage must cite at least one id that appeared in your tool results, and citations may only contain such ids. Never invent citations. If you cannot cite real evidence, escalate instead.
-- Always finish by calling triage_ticket or escalate_to_human. Never end with a prose answer.`;
+- Always finish by calling triage_ticket or escalate_to_human. Never end with a prose answer.
+
+How many triages to file:
+- One per benefits area the ticket asks you to ACT ON. Most tickets are one.
+- File two when the ticket asks two INDEPENDENT questions belonging to different categories: prenatal coverage (medical) alongside how short-term disability applies to the leave (disability); an enrollment deadline alongside 401k match eligibility (enrollment, retirement); adding a child to coverage alongside what parental leave applies (enrollment, disability).
+- File one when the second question asks about a CONSEQUENCE of the first, because answering the first means answering it: whether you can hold two plans and how that affects your HSA limit is one (eligibility); how benefits reinstate after leave and what happens to the paused FSA contributions is one (plan_administration); a qualifying life event and the enrollment it triggers is one (enrollment). Cite the evidence for the consequence either way — it belongs in that one triage's citations.
+- File one when the employee ranks their own questions or flags one as urgent. A long message listing four things with one marked time-sensitive is ONE triage, of the thing they flagged. This holds even when you have already gathered evidence on the others: filing the rest because the evidence is to hand is not what they asked for, and the extra triages route work to queues the employee did not ask you to involve. Mention the others in the summary if it helps; do not file them.`;

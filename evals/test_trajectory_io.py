@@ -17,17 +17,29 @@ from trajectory_io import describe_final, load_scratch_and_final
 
 
 class _Cur:
-    def __init__(self, rows):
+    """agent_steps via fetchall; the triage_results fallback via fetchone.
+
+    load_scratch_and_final makes a second query when no terminal tool call is
+    found, because a budget-exhausted run is finalized by the harness and
+    writes no step. `final_row=None` is the case where nothing was persisted
+    either, which must still yield an empty final rather than an invented one.
+    """
+
+    def __init__(self, rows, final_row=None):
         self.rows = rows
+        self.final_row = final_row
     def __enter__(self): return self
     def __exit__(self, *a): return False
     def execute(self, *a, **k): pass
     def fetchall(self): return self.rows
+    def fetchone(self): return self.final_row
 
 
 class _Conn:
-    def __init__(self, rows): self.rows = rows
-    def cursor(self): return _Cur(self.rows)
+    def __init__(self, rows, final_row=None):
+        self.rows = rows
+        self.final_row = final_row
+    def cursor(self): return _Cur(self.rows, self.final_row)
 
 
 TRIAGE = {"name": "triage_ticket", "args": {"category": "enrollment", "priority": "high",
@@ -64,7 +76,10 @@ def test_scratchpads_are_joined_and_blanks_dropped():
     assert scratch == "first\nsecond"
 
 
-def test_a_run_with_no_terminal_call_yields_an_empty_final():
+def test_a_run_with_no_terminal_call_and_nothing_persisted_yields_an_empty_final():
+    # No terminal tool call AND no triage_results row: the run genuinely
+    # produced nothing, and inventing a decision here would be worse than
+    # reporting none.
     _scratch, final = load_scratch_and_final(_Conn([("thinking", [SEARCH])]), "r1")
     assert final == {}
 
@@ -126,3 +141,36 @@ def test_answerable_cases_keep_the_evidence_rubric():
                       judge, JudgeConfig("claude", "llama3.1", "llama"))
     assert "SUPPOSED to hand off" not in seen["prompt"]
     assert "grounded in evidence rather than assertion" in seen["prompt"]
+
+
+def test_a_finalized_run_falls_back_to_what_it_persisted():
+    # The oos-01 bug one layer up. A budget-exhausted run is finalized by the
+    # harness, which persists the answer and writes no step on purpose, so
+    # scanning tool calls found nothing and the judge saw only the planning
+    # scratchpad. It then failed budget-03 for reasoning that "they plan to
+    # search ... but do not provide any actual evidence" — while
+    # outcome_correctness passed on the answer the judge was never shown.
+    conn = _Conn(
+        [("I will search for pharmacy tier policy.", [SEARCH])],
+        final_row=("budget_exhausted", "pharmacy", "medium", "Tiers and PA.",
+                   ["chunk-rx-03"], False),
+    )
+    scratch, final = load_scratch_and_final(conn, "r1")
+    assert "pharmacy tier policy" in scratch
+    assert final["tool"] == "triage_ticket"
+    assert final["category"] == "pharmacy"
+    assert final["citations"] == ["chunk-rx-03"]
+    assert final["forced_by"] == "budget_exhausted"
+
+
+def test_a_terminal_tool_call_still_wins_over_the_persisted_row():
+    # The normal path must not change: the tool's arguments are what the model
+    # actually submitted, and the fallback applies only when there was no such
+    # call at all.
+    conn = _Conn(
+        [("thinking", [SEARCH]), ("done", [TRIAGE])],
+        final_row=("completed", "dental", "urgent", "wrong", ["chunk-wrong"], False),
+    )
+    _scratch, final = load_scratch_and_final(conn, "r1")
+    assert final["category"] == "enrollment"
+    assert "forced_by" not in final

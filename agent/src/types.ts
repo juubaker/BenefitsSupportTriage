@@ -66,7 +66,31 @@ export type AgentEvent =
   | { type: "model_delta"; text: string }
   | { type: "tool_call"; step: number; name: string; args: unknown }
   | { type: "tool_result"; step: number; name: string; summary: string; isError: boolean }
-  | { type: "loop_guard"; step: number; tool: string; action: "nudged" | "forcing_final" | "final_rejected" }
+  | {
+      type: "loop_guard";
+      step: number;
+      tool: string;
+      // final_persist_failed: the finalized result was valid but could not be
+      // written to triage_results. The caller still gets the answer; this says
+      // the run has no record, which is otherwise invisible.
+      //
+      // final_unparseable: the final call produced nothing usable — the
+      // provider errored, the model answered in prose, or the JSON was cut
+      // off. Previously a bare catch discarded all three indistinguishably.
+      // extra_terminal_skipped: the turn carried more than one terminal call.
+      // The first is honoured and the rest are not executed — they run in
+      // parallel, so without this each one wrote its own rows and no guard
+      // could see the others.
+      action:
+        | "nudged"
+        | "forcing_final"
+        | "final_rejected"
+        | "final_persist_failed"
+        | "final_unparseable"
+        | "extra_terminal_skipped";
+      /** Why, when the action alone does not say it. */
+      detail?: string;
+    }
   /**
    * The primary provider failed and the run restarted on the fallback. Carries
    * the reason: before this event existed the error was swallowed unless OTLP
@@ -82,7 +106,19 @@ export type AgentEvent =
     }
   | { type: "compaction"; step: number; droppedApproxTokens: number }
   | { type: "step_completed"; record: StepRecord }
-  | { type: "terminal"; state: TerminalState; result?: TriageResult };
+  | {
+      type: "terminal";
+      state: TerminalState;
+      /**
+       * The triage this run filed. For a ticket spanning more than one
+       * benefits area it is the first of several — `results` carries them
+       * all. Kept as a single object so existing consumers (the UI reads
+       * result.category) are unaffected by multi-area tickets.
+       */
+      result?: TriageResult;
+      /** Every triage filed, in the order the model filed them. */
+      results?: TriageResult[];
+    };
 
 // ---------- Persistence records (mirror the Drizzle schema) ----------
 

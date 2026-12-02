@@ -40,14 +40,31 @@ class ExpectedTrajectory:
     min_retrieval_calls: int = 0
     # Acceptable terminal states (usually ["completed"]).
     allowed_terminal_states: list[str] = field(default_factory=lambda: ["completed"])
-    # Per-case token ceiling for the budget-adherence metric.
+    # Per-case token ceiling for the budget-adherence metric. This is the
+    # assertion: what the finished run must not have exceeded.
     token_ceiling: int = 30_000
+    # What the AGENT is told its budget is, sent as RunOptions.tokenBudget.
+    #
+    # These are two different things and conflating them is why the budget
+    # bucket tested nothing: token_ceiling is checked after the fact and never
+    # reached the agent, so five cases ran at ~3,900 tokens against a 60,000
+    # default. The metric could not fail and budget_exhausted -> finalize()
+    # was never executed. Set this below what a case actually spends to drive
+    # the constrained path on purpose.
+    token_budget: dict | None = None
 
 
 @dataclass(frozen=True)
 class ExpectedOutcome:
     category: str | None = None
     priority: str | None = None
+    # When a ticket genuinely spans more than one benefits area, every
+    # category it should file. `category` stays the single-area shorthand that
+    # 39 of the 40 cases use; `categories` is the full set when there is more
+    # than one. multihop-05 is the first: prenatal coverage is medical, and
+    # short-term disability is disability, so the agent filing either one
+    # alone was being marked wrong for a choice the schema forced on it.
+    categories: list[str] = field(default_factory=list)
     must_escalate: bool = False
     # Chunk ids that a grounded answer should cite at least one of.
     grounding_ids: list[str] = field(default_factory=list)

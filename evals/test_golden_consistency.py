@@ -160,3 +160,103 @@ def test_the_rubric_warns_that_form_is_not_the_test():
     guidance = _priority_guidance().lower()
     assert "not by the form of the question" in guidance
     assert "the same words can be either" in guidance
+
+
+def test_the_guidance_states_which_band_an_open_enrollment_ticket_sits_in():
+    """medium and high could both be read onto an open-enrollment ticket.
+
+    medium says "nothing expires if they wait"; high says "a deadline is
+    running ... a new hire's enrollment window". Open enrollment satisfies
+    either reading, and with the rule unstated the model split both ways on
+    one bucket: budget-03 came back low and budget-05 came back high, both
+    labelled medium, and which of the two failed moved from run to run.
+
+    The rule is that a deadline must belong to this employee — every high
+    example does — while open enrollment is a scheduled period everyone
+    shares. This asserts the rule is still stated, because removing it looks
+    harmless and costs a nightly to rediscover.
+    """
+    guidance = _priority_guidance().lower()
+    assert "open enrollment" in guidance, (
+        "PRIORITY_GUIDANCE no longer says where an open-enrollment ticket sits. "
+        "Without it, medium and high are both defensible and the budget bucket "
+        "fails unpredictably."
+    )
+    assert "belongs to this employee" in guidance or "this employee" in guidance, (
+        "the open-enrollment rule rests on the deadline being the employee's own; "
+        "state that, or the distinction is just an exception list."
+    )
+
+
+def test_the_guidance_separates_a_running_deadline_from_an_approaching_one():
+    """medium against high needs the same treatment as low against medium.
+
+    budget-04 — elective surgery six weeks out, asking how far in advance to
+    file an STD claim — measured 3/5 medium and 2/5 high, so it failed about
+    two nightlies in five on a boundary nobody had decided. "A deadline means
+    one that belongs to this employee", added for the open-enrollment rule,
+    is true and swept in deadlines that are not live yet.
+
+    The rule turns on whether a window has opened or coverage will lapse, not
+    on how near the date is, which is what keeps a dependent aging off and a
+    job loss at high even weeks out.
+    """
+    guidance = _priority_guidance().lower()
+    assert "running, not merely approaching" in guidance, (
+        "nothing distinguishes a window that has opened from a date being "
+        "planned for; budget-04 is the case that turns on it"
+    )
+    assert "planning ahead is not urgency" in guidance
+
+
+def _triage_schema_text() -> str:
+    """triage_ticket's schema text, as the provider receives it.
+
+    Parsed out of tools.ts rather than imported, in keeping with the other
+    checks in this file: the eval suite has no TypeScript runtime.
+    """
+    return TOOLS_TS.read_text()
+
+
+def test_the_guidance_states_both_halves_of_the_splitting_rule():
+    """Two questions both needing answers is two triages; a ranked list is one.
+
+    The schema allowing several triages is only half a rule. Given the option
+    with nothing to bound it, a nightly over-split six cases: five multihop
+    tickets whose labels turned out to be the thing behind, and budget-02,
+    which lists four topics and ends "if you can only address one thing,
+    address the spouse coverage question because it is time-sensitive." The
+    model filed three for it. The axis is whether the ticket asks for both to
+    be acted on, not how many areas it mentions.
+    """
+    text = _triage_schema_text()
+    assert "asks you to ACT ON" in text, (
+        "the splitting rule no longer says the test is whether the ticket asks "
+        "for each area to be acted on"
+    )
+    assert "ranks their own questions" in text, (
+        "nothing tells the model to defer to an employee who ranks their own "
+        "questions; budget-02 is the case that needs it"
+    )
+    assert "CONSEQUENCE of the" in text, (
+        "the rule no longer distinguishes two independent asks from a question "
+        "about the consequence of another; multihop-07 and multihop-10 are the "
+        "cases that turn on it"
+    )
+
+
+def test_multi_area_cases_declare_every_category_they_expect():
+    """A case using `categories` must list at least two, and not also set `category`.
+
+    Mixing the two would let a case quietly expect one thing and assert
+    another, since outcome_correctness reads `categories` when it is present.
+    """
+    for case in load_cases():
+        cats = case.outcome.categories
+        if not cats:
+            continue
+        assert len(cats) >= 2, f"{case.id}: `categories` with one entry — use `category`"
+        assert case.outcome.category is None, (
+            f"{case.id}: sets both `category` and `categories`; outcome_correctness "
+            "reads `categories`, so the other is silently ignored"
+        )

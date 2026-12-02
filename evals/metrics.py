@@ -7,7 +7,7 @@ runs nightly only.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cases import GoldenCase
 
@@ -30,6 +30,10 @@ class RunData:
     # the decision the run submitted to triage_ticket (None when it escalated)
     submitted_category: str | None = None
     submitted_priority: str | None = None
+    # Every category filed, in order. A ticket spanning two benefits areas
+    # files one triage per area, so submitted_category is the first of several
+    # rather than the only one.
+    submitted_categories: list[str] = field(default_factory=list)
 
     @property
     def all_tools(self) -> list[str]:
@@ -116,13 +120,26 @@ def outcome_correctness(case: GoldenCase, run: RunData) -> MetricResult:
     def norm(v: str | None) -> str | None:
         return v.strip().lower() if isinstance(v, str) else None
 
-    cat_ok = expected_cat is None or norm(run.submitted_category) == norm(expected_cat)
+    # Expected categories as a set, because a ticket can genuinely be two.
+    # multihop-05 asks about prenatal coverage AND how short-term disability
+    # applies: prenatal coverage is medical, short-term disability is
+    # disability, and the agent filing one of them was marked wrong for a
+    # choice the schema forced on it. A case declaring one category still
+    # requires exactly one — a run that files two areas where one was expected
+    # has over-split, and that is a failure, not a bonus.
+    expected_cats = case.outcome.categories or ([expected_cat] if expected_cat else [])
+    filed_cats = run.submitted_categories or (
+        [run.submitted_category] if run.submitted_category else []
+    )
+    cat_ok = not expected_cats or (
+        {norm(c) for c in expected_cats} == {norm(c) for c in filed_cats}
+    )
     pri_ok = expected_pri is None or norm(run.submitted_priority) == norm(expected_pri)
     ok = cat_ok and pri_ok
     detail = (
         "ok"
         if ok
-        else f"category={run.submitted_category!r} expected={expected_cat!r} "
+        else f"categories={filed_cats!r} expected={expected_cats!r} "
         f"priority={run.submitted_priority!r} expected={expected_pri!r}"
     )
     return MetricResult("outcome_correctness", float(ok), ok, detail)

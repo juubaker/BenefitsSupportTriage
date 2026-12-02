@@ -13,11 +13,10 @@ and triage to any MCP host (Claude Desktop, Claude Code, Cursor). Underneath
 both runs the v2 agent: a bounded tool-use loop with token budgeting, a per-run
 tool registry and OpenTelemetry tracing, serving `POST /api/triage`.
 
-On `claude-sonnet-4-6` it scores 39–40 of the 40 golden cases, with every
-retrieval, loop and escalation metric at 1.0 and one case sitting on a
-priority boundary. The scorecard records which provider actually generated the
-tokens. See [Evaluation](#evaluation) for what that measures and what it does
-not.
+On `claude-sonnet-4-6` it scores 39/40 of the 40 golden cases in CI (nightly
+gate: 0.975, floor 0.95), with every retrieval, loop and escalation metric at
+1.0. The scorecard records which provider actually generated the tokens. See
+[Evaluation](#evaluation) for what that measures and what it does not.
 
 ## Architecture
 
@@ -238,16 +237,21 @@ which distinguishes a bad key (401) from a model the key cannot use (403), a
 wrong model name (404), rate limiting (429) and an empty credit balance (400).
 
 The root suite skips its Postgres integration tests unless `TEST_DATABASE_URL`
-is set. On every pull request, CI (`.github/workflows/eval.yml`) typechecks
-and tests the agent package against Postgres with pgvector and runs the eval
-harness self-tests. The smoke and nightly eval jobs are written but commented
-out: they drive real agent runs, so they need the app, Ollama and a migrated
-database started in CI first.
+is set. CI (`.github/workflows/eval.yml`) runs three jobs: `unit` on every pull
+request (typecheck, the full test suite, the eval harness self-tests — no
+secrets, so forks run it too); `smoke` on every pull request to this repo (10
+deterministic cases pinned to Claude, gate 1.0); and `nightly` on a 7am UTC
+cron, a `v*` tag, or by hand (`gh workflow run eval.yml -f suite=nightly`), all
+40 cases plus the judge metric, gate 0.95. Both gate jobs bring up Postgres
+with pgvector, Ollama, a migrated database and the ingested corpus via a
+composite action (`.github/actions/triage-stack`) before scoring anything, and
+both fail outright — rather than silently skip — if `ANTHROPIC_API_KEY` isn't
+set as a repo secret.
 
 ## Evaluation
 
 Full nightly suite on `claude-sonnet-4-6`, pinned with `--provider anthropic`.
-Repeated runs land at 39–40 of 40 in about ten minutes:
+The first CI nightly, once the pipeline itself was proven, landed at:
 
 | Metric | Rate |
 |---|---|
@@ -260,18 +264,37 @@ Repeated runs land at 39–40 of 40 in about ten minutes:
 | token_budget_adherence | 1.00 |
 | tool_choice_correctness | 1.00 |
 | reasoning_quality (judge) | 1.00 |
-| outcome_correctness | 0.975–1.00 |
+| outcome_correctness | 0.975 |
 
-Nine metrics hold at 1.0 across runs. `outcome_correctness` is the one that
-moves, and it moves on a single case: **budget-03** asks which pharmacy tiers
-three named drugs fall into, in a ticket framed as choosing a plan during open
-enrollment. The tier question reads `low` and the framing reads `medium`; the
-agent has answered each about half the time. The label is `medium` and is
-correct — the fix belongs in how the rubric distinguishes a lookup from a
-decision, not in the label.
+Nine metrics hold at 1.0. `outcome_correctness` is the one open miss, and it's
+a single case: **multihop-08** ("we're adopting — how do I add the child to
+coverage, and what parental leave applies?") is labelled as two categories,
+`enrollment` and `disability`, because the two asks are independent and this
+taxonomy puts income replacement during leave under disability. The agent
+files `enrollment` alone. Priority is correct every time; only the second
+triage is missing, across three different code states (the splitting rule in
+the system prompt only, a reminder restored to the tool schema, the policy
+floor put back to 0.60) — so the cause is not placement and not the floor.
+What's actually unresolved is a labelling question the project got wrong once
+already: an earlier "splits 5/5" baseline for this case was measured *before*
+it was relabelled to two categories, so passing meant filing *one* triage
+against what was then a one-category label — the opposite of what it looked
+like. Resolving it properly means a bisect with the label held constant, one
+variable per measurement; see the comment block on `multihop-08` in
+`evals/golden/multihop.yaml`. Deliberately not patched by adding this ticket's
+shape as a worked example in the prompt — that would make the suite 40/40 and
+the eval weaker without saying anything about the general rule.
+
+Six of the ten multi-hop cases carry similar history: they were briefly
+relabelled on the strength of one nightly run each, then five more `--case`
+runs reverted three of them. The header of `evals/golden/multihop.yaml`
+records the rule that came out of that (two independent questions are two
+tickets; a question about the *consequence* of another question is part of
+answering the first) and the process lesson it cost to learn it: measure a
+label with five runs before writing it down, not after.
 
 So `--min-pass-rate 0.95` is the honest nightly gate. Smoke is
-deterministic-only and holds 1.0.
+deterministic-only, scores 10 cases, and holds 1.0.
 
 **What the number rests on.** Every scorecard records the provider that
 actually generated the tokens, read from `token_ledger` rather than from
@@ -282,36 +305,43 @@ reporting. This matters here: for weeks every run failed over to local
 llama3.1 on the first API call and nothing recorded why, so earlier scorecards
 read as Claude results and were not.
 
+A suite also now gives up after three consecutive runs that never start,
+rather than exhausting the provider's error on every remaining case — the
+first live CI nightly ran out of API credit at case 30 of 40 and originally
+burned through the other eleven before reporting it. One bad start is noise;
+three in a row is the provider, the key or the app.
+
 **The retrieval thresholds are measured, not chosen.** `policy_floor.py` scores
-each case against the `chunk_key`s its own `grounding_ids` require. At a 0.65
-floor only 37 of 43 required chunks were reachable, and one miss was the
-rank-1 chunk for its case; at 0.60 recall is 100%. `k` is not the lever — k=5,
-8 and 10 all returned 86%. `ticket_floor.py` does the same for precedent,
-where there is no labelled ground truth, by measuring the score distribution.
-Both floors landed on 0.60 from independent measurements, and the comments in
-`agent/src/services/pg-triage-services.ts` carry the numbers.
+each case against the `chunk_key`s its own `grounding_ids` require, from the
+raw ticket text. `evals/query_probe.py` scores one arbitrary query instead,
+reporting a chunk's rank as well as its score — the gap that closes, since the
+agent searches with its own refined per-topic queries rather than the whole
+ticket. The policy floor is **0.59**, re-measured this way after the raw-text
+measurement said 0.60; the ticket floor stayed at **0.60**. Both constants live
+in `agent/src/services/pg-triage-services.ts`, with the measurements in the
+comments beside them, and a test pins both edges of the window they were
+measured from.
 
 **What it does not show.** `reasoning_quality` comes from a local llama3.1
 judge — a different model family from the worker, which is the constraint that
 matters, and free, but not a strong judge. No golden case requires
 `find_similar_tickets`, so the precedent path works and is cited in live runs
 but is not measured by the gate. And a suite is 40 model calls plus 40 judge
-calls over ten minutes: three separate runs degraded partway through before
-provider retries were added, with cut streams surfacing as cases that reached
-no decision. That is absorbed now, but the suite has no pacing, so a tighter
-rate limit would show up the same way.
+calls over twenty-some minutes: a slow or rate-limited provider shows up as
+the same "run never started" signal as a dead one, so a tighter rate limit on
+the account would read identically to an outage.
 
 ## Status
 
 In place: the v1 reviewer pipeline, the MCP server, the v2 agent mounted at
 `POST /api/triage` with measured retrieval floors, the eval harness with a
-wired judge, and a passing nightly suite. Open:
+wired judge, and CI running both eval gates end to end — composite action,
+Ollama, dual-model pull, migrations, ingest, a live app, and a passing nightly
+(0.975, floor 0.95). Open:
 
-- **Reproduce the 40/40.** One run so far. A second clean run makes it a
-  baseline; the nightly gate probably belongs at 0.95 rather than 1.0, since
-  the judge metric is stochastic. Smoke is deterministic and can hold 1.0.
-- **CI eval gates.** The jobs exist but need the app, Ollama and a migrated
-  database started in the workflow before they can be uncommented.
+- **multihop-08.** The one documented miss — see
+  [Evaluation](#evaluation). Needs a bisect with the label held constant, not
+  another guess at the prompt.
 - **A stronger judge.** `judge_client.make_judge_call` is the single swap
   point; llama3.1 is the honest free option, not the best one.
 - **Consolidating retrieval.** Embedding and vector search still exist in
@@ -338,7 +368,7 @@ wired judge, and a passing nightly suite. Open:
 - [agent/README.md](agent/README.md): the agent package and its ports
 - [evals/README.md](evals/README.md): evaluation approach
 - [docs/demo.md](docs/demo.md): walkthrough
-- [RUNBOOK-integrated.md](RUNBOOK-integrated.md): troubleshooting table, including provider failover and scorecard provenance
+- [RUNBOOK-integrated.md](RUNBOOK-integrated.md): identical to RUNBOOK.md today (historically a separate doc; worth merging into one file rather than keeping two in sync by hand)
 
 ## License
 

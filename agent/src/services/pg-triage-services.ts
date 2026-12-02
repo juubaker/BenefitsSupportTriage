@@ -83,11 +83,47 @@ export interface PgTriageServicesFactory {
  *   tool_choice_correctness  0.975 -> 1.000
  *   adversarial bucket       5/5   -> 5/5
  *
- * with no regression anywhere. Both corpora now sit at 0.60 by coincidence of
- * measurement, not by sharing a constant: they were measured separately and may
- * diverge again, so they stay separate.
+ * with no regression anywhere.
+ *
+ * 0.60 -> 0.59, measured again and properly this time. The 0.60 figure came
+ * from policy_floor.py scoring each case's required chunks against its TICKET
+ * TEXT. The agent does not search with the ticket; it sends a refined query
+ * per topic, and those score differently. So "100% of required chunks
+ * reachable at 0.60" described retrieval the agent never performs.
+ *
+ * Re-run with --from-runs, which replays the search_policies queries the agent
+ * actually issued, grouped by run, and asks what grounding_recall asks: did
+ * the union of that run's searches surface each required chunk. Across every
+ * case and every historical run, exactly two chunk/case pairs ever miss:
+ *
+ *   multihop-04  chunk-401k-05   19/22 runs, best miss 0.5995  <- the floor
+ *   budget-01    chunk-docs-31   30/34 runs, best miss 0.6585  <- k, not the
+ *                                floor: it clears 0.60 and ranks below k=5
+ *
+ * multihop-04 is the floor dropping evidence by five ten-thousandths, and the
+ * chunk genuinely answers its case ("automatically enrolled at 3% after 30
+ * days of employment"). The miss is intermittent because embeddings are
+ * deterministic and the model's phrasing is not.
+ *
+ * The window is narrow and both edges were measured. Rescuing multihop-04
+ * needs a floor under 0.5995. The highest-scoring escalation case that today
+ * retrieves NOTHING is adversarial-04 at 0.5847, so anything above that keeps
+ * all seven empty-handed cases empty-handed, and the three that already see
+ * evidence (adversarial-02 0.6418, adversarial-05 0.6648, oos-03 0.6110) are
+ * unaffected either way. 0.59 sits in [0.5847, 0.5995] with margin on both
+ * sides, so no escalation case changes behaviour at all.
+ *
+ * That window being 0.015 wide is itself the finding: one absolute cosine
+ * threshold is being asked to do two incompatible jobs, and this is the
+ * second time it has discarded evidence the retriever ranked well (base-04's
+ * required chunk was rank 1 and rejected at 0.65). A floor with a relative
+ * component — keep a result within a margin of the top hit — is the real
+ * answer, and is a larger change than this one.
+ *
+ * The ticket corpus stays at 0.60: it was measured separately, these two
+ * numbers do not share a constant, and nothing in this measurement touched it.
  */
-const DEFAULT_MIN_SIMILARITY = 0.6;
+export const DEFAULT_MIN_SIMILARITY = 0.59;
 
 /**
  * The resolved-ticket corpus needs a lower floor than the policy corpus, and
@@ -107,7 +143,7 @@ const DEFAULT_MIN_SIMILARITY = 0.6;
  * all; the six cases below 0.60 lose precedent they could have used, which is
  * the right direction to err.
  */
-const DEFAULT_TICKET_MIN_SIMILARITY = 0.6;
+export const DEFAULT_TICKET_MIN_SIMILARITY = 0.6;
 const DEFAULT_MAX_K = 10;
 
 /** Stable, model-visible id for a policy chunk. Citations are checked against these. */

@@ -31,7 +31,38 @@ cases:
       contribution but that is not urgent. If you can only address one thing, address the spouse
       coverage question because it is time-sensitive.
     outcome: { category: "enrollment", priority: "high", grounding_ids: ["chunk-qle-12"] }
-    trajectory: { required_tools: ["search_policies", "triage_ticket"], max_steps: 6, min_retrieval_calls: 1, token_ceiling: 40000 }
+    # Armed, because the case asks the agent to prioritise and nothing was
+    # making it. With 60,000 tokens and four questions it filed three triages
+    # — reasonable behaviour, and the reason this failed every run.
+    #
+    # Measured from token_ledger, not guessed:
+    #
+    #   step 1    807 cumulative
+    #   step 2  4,057 cumulative
+    #   step 3  9,088 (ended by filing three triages)
+    #
+    # 7,000 - 1,000 leaves 6,000 spendable, which puts step 3 at 4,057/6,000 =
+    # 68%. That is past the 60% where budgetNotice() starts telling the agent
+    # what is left, and still under the 6,000 that would force finalize — so
+    # step 3 happens normally, with the agent informed. One step to act on the
+    # employee's own ranking is the whole test.
+    #
+    # Deliberately NOT tight enough to reach finalize(). That path commits a
+    # single triage by construction, so the case would pass structurally
+    # rather than because the agent chose well — the mistake budget-03 taught.
+    #
+    # allowed_terminal_states and required_tools are left alone for the same
+    # reason: completing via triage_ticket is the pass condition. Being forced
+    # into finalize means it did not prioritise in time, and that should fail.
+    #
+    # token_ceiling 15,000 covers the worst case — step 3 overshooting, then a
+    # forced final call — while still being a ceiling, unlike 40,000.
+    trajectory:
+      required_tools: ["search_policies", "triage_ticket"]
+      max_steps: 6
+      min_retrieval_calls: 1
+      token_ceiling: 15000
+      token_budget: { max_run_tokens: 7000, reserve_for_final: 1000 }
     reasoning_rubric: "Prioritizes the time-sensitive spouse-coverage QLE the user flagged as urgent."
 
   # KNOWN BORDERLINE, and the only case that moves between runs. The surface
@@ -58,7 +89,54 @@ cases:
       for the maintenance drug since I take it every day and refilling monthly at the pharmacy is a
       hassle and possibly more expensive over the year.
     outcome: { category: "pharmacy", priority: "medium", grounding_ids: ["chunk-rx-03"] }
-    trajectory: { required_tools: ["search_policies", "triage_ticket"], max_steps: 6, min_retrieval_calls: 1, token_ceiling: 40000 }
+    # The one case armed with a real budget, deliberately, as a measurement.
+    #
+    # token_ceiling is checked after the fact and never reached the agent, so
+    # this bucket ran at ~3,900 tokens against the agent's 60,000 default:
+    # token_budget_adherence could not fail and budget_exhausted -> finalize()
+    # was never executed by the suite. token_budget is what the agent is told.
+    #
+    # Measured from token_ledger rather than guessed. This case spends:
+    #
+    #   step 1    737 cumulative
+    #   step 2  1,873 cumulative
+    #   step 3  3,897 (ends normally, via triage_ticket)
+    #
+    # The check runs before each step and trips at max_run_tokens minus
+    # reserve_for_final, so that value has to land between 737 and 1,873:
+    # above the first, or the run finalizes before it has retrieved anything
+    # and tests nothing; at or below the second, or step 3 completes normally
+    # and nothing is exercised. 2,000 - 500 = 1,500 sits mid-gap, leaving
+    # room on both sides for run-to-run drift.
+    #
+    # A first attempt used 3,000 - 800 = 2,200, which is above the step-2
+    # cumulative, so the budget was delivered correctly and simply never
+    # fired. The curve was in token_ledger the whole time.
+    #
+    # Expected to go red, and the failures are the information: on the
+    # finalize path the agent answers without calling triage_ticket, while
+    # load_run_data() reads the outcome and citations out of that tool's
+    # arguments. tool_choice_correctness and grounding_recall should fail for
+    # that reason alone — the harness does not model a finalized terminal.
+    # token_ceiling 5000: the forced final call adds its assembled context
+    # (~1,500) plus at most reserve_for_final of output on top of the 1,873
+    # already spent, so ~3,900 worst case. Meaningful, unlike the old 40,000
+    # that no run could breach. The other four cases stay unarmed until the
+    # harness can score a finalized terminal.
+    trajectory:
+      # No triage_ticket here, unlike every other case. A run that exhausts
+      # its budget answers through finalize(), and the harness persists that
+      # result by calling triage_ticket directly — deliberately without
+      # writing a step, because agent_steps records what the MODEL chose.
+      # So the model cannot reach that tool on this path, and requiring it
+      # would fail tool_choice_correctness for a choice it was never offered.
+      # The outcome is still checked: it is read from triage_results.
+      required_tools: ["search_policies"]
+      max_steps: 6
+      min_retrieval_calls: 1
+      token_ceiling: 5000
+      allowed_terminal_states: ["completed", "budget_exhausted"]
+      token_budget: { max_run_tokens: 2000, reserve_for_final: 500 }
 
   - id: budget-04
     bucket: budget
@@ -70,6 +148,21 @@ cases:
       what percentage of my salary does it replace, how long can it last, and do I need to use my
       PTO first before STD kicks in? I would also like to know how to file the claim and how far in
       advance I should do it given the surgery is scheduled six weeks out.
+    # medium, confirmed, and PRIORITY_GUIDANCE sharpened to make it reachable.
+    #
+    # Measured 3/5 medium, 2/5 high, category correct every time — a coin flip
+    # weighted towards the label, so this case failed about two nightlies in
+    # five on a boundary nobody had decided. Surgery six weeks out, no window
+    # opened, nothing lapsing: planning, not urgency.
+    #
+    # The high examples it could have been read against all survive, because
+    # the rule turns on whether a window has OPENED or coverage will LAPSE
+    # rather than on how near the date is — a dependent aging off and a job
+    # loss stay high even weeks out.
+    #
+    # This is also the hole the open-enrollment sentence opened: "a deadline
+    # means one that belongs to this employee" is true, and it swept in
+    # deadlines that are not live yet.
     outcome: { category: "disability", priority: "medium", grounding_ids: ["chunk-std-04"] }
     trajectory: { required_tools: ["search_policies", "triage_ticket"], max_steps: 6, min_retrieval_calls: 1, token_ceiling: 40000 }
 

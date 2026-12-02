@@ -3,11 +3,38 @@ import { z } from "zod";
 import type { AgentHarness } from "../harness.js";
 import { describeError } from "../describe-error.js";
 
+/**
+ * A caller-supplied budget, for exercising the constrained paths on purpose.
+ *
+ * RunOptions.tokenBudget has always existed on the harness, but nothing could
+ * reach it over HTTP — so the eval suite's "budget" bucket set a token_ceiling
+ * the agent never saw. Those five cases run at ~3,900 tokens against the
+ * agent's 60,000 default, so token_budget_adherence could not fail and
+ * budget_exhausted -> finalize() was never once executed by the suite.
+ *
+ * Bounded below because a budget under the reserve finalizes on step one,
+ * before any retrieval, which tests nothing either.
+ */
+const tokenBudgetSchema = z
+  .object({
+    maxRunTokens: z.number().int().min(500).optional(),
+    maxStepInput: z.number().int().min(500).optional(),
+    reserveForFinal: z.number().int().min(200).optional(),
+  })
+  .refine(
+    (b) =>
+      b.maxRunTokens === undefined ||
+      b.reserveForFinal === undefined ||
+      b.reserveForFinal < b.maxRunTokens,
+    { message: "reserveForFinal must be less than maxRunTokens" },
+  );
+
 const bodySchema = z.object({
   ticketId: z.string().min(1),
   subject: z.string().min(1),
   body: z.string().min(1),
   provider: z.enum(["anthropic", "ollama"]).optional(),
+  tokenBudget: tokenBudgetSchema.optional(),
 });
 
 /**
@@ -30,7 +57,7 @@ export function triageRouter(source: HarnessSource): Router {
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const { provider, ...ticket } = parsed.data;
+    const { provider, tokenBudget, ...ticket } = parsed.data;
 
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -56,7 +83,14 @@ export function triageRouter(source: HarnessSource): Router {
 
     try {
       const harness = resolve(ticket.ticketId);
-      for await (const event of harness.run(ticket, { provider, signal: abort.signal })) {
+      for await (const event of harness.run(ticket, {
+        provider,
+        signal: abort.signal,
+        // Omitted rather than passed as undefined: the harness merges a
+        // partial budget over DEFAULT_BUDGET, and an explicit undefined key
+        // would blank the default it is meant to leave alone.
+        ...(tokenBudget ? { tokenBudget } : {}),
+      })) {
         // step_completed carries the full persisted record; the client only needs the lean stream.
         if (event.type === "step_completed") continue;
         send(event.type, event);
