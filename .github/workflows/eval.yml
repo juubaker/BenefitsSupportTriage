@@ -2,6 +2,15 @@ name: eval
 
 on:
   workflow_dispatch:
+    inputs:
+      suite:
+        description: >
+          Which gate to run by hand. The nightly is otherwise only reachable
+          by waiting for the 7am UTC cron or cutting a tag, which is no way to
+          iterate on it — and it is the half with the 4.7GB judge model pull.
+        type: choice
+        options: [smoke, nightly]
+        default: smoke
   pull_request:
   push:
     tags: ["v*"]
@@ -58,7 +67,9 @@ jobs:
   # Skipped without ANTHROPIC_API_KEY so a fork's PR reports a clean skip
   # rather than a confusing failure.
   smoke:
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'workflow_dispatch' && inputs.suite == 'smoke')
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -125,7 +136,10 @@ jobs:
   # Judge-model separation is still enforced: JudgeConfig.validate() refuses a
   # judge whose family matches the worker's, and llama against claude is fine.
   nightly:
-    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')
+    if: >-
+      github.event_name == 'schedule'
+      || startsWith(github.ref, 'refs/tags/')
+      || (github.event_name == 'workflow_dispatch' && inputs.suite == 'nightly')
     runs-on: ubuntu-latest
     services:
       postgres:
